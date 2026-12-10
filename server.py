@@ -458,27 +458,59 @@ def h_entries(con, body, sid):
 
 
 LECH_STEP = 5
+LECH_MIN_SHARE = 5  # người thắng ít nhất bị trừ tối đa 1/5 số thắng
 
 
 def split_diff(nets: list, diff: int) -> list:
-    """Chia độ lệch cho người dương, theo bội của 5, người dương nhiều nhất nhận trước.
+    """Chia độ lệch cho người dương theo tỉ lệ số thắng: thắng nhiều chia nhiều, thắng ít chia ít.
 
-    nets: [(player_id, net)] theo thứ tự trong buổi. Trả về [(player_id, adjust)], tổng adjust = diff.
+    nets: [(player_id, net)] theo thứ tự trong buổi. Trả về [(player_id, adjust)].
     diff > 0 (dương nhiều hơn âm): người dương bị trừ; diff < 0: người dương được cộng thêm.
-    Phần lẻ dưới 5 (nếu có) dồn cho người đứng đầu.
+    - Mọi phần chia là bội của 5; độ lệch làm tròn tới bội 5 gần nhất (thực tế luôn chia hết).
+    - Bị trừ: không ai bị trừ quá số mình thắng; người thắng ít nhất (khi còn người thắng nhiều hơn)
+      bị trừ tối đa 1/5 số thắng. Phần vượt mức trần chia tiếp theo tỉ lệ cho những người còn lại.
+      Không chia hết được thì phần còn lại để nguyên là lệch.
+    Làm tròn kiểu "phần dư lớn nhất". Thuật toán phải giống splitDiff trong static/app.js.
     """
     winners = sorted((p for p in nets if p[1] > 0), key=lambda p: -p[1])  # sort ổn định: bằng nhau giữ thứ tự buổi
     if not winners or not diff:
         return []
     sign = 1 if diff > 0 else -1
-    units, rem = divmod(abs(diff), LECH_STEP)
-    base, extra = divmod(units, len(winners))
-    out = []
-    for i, (pid, _) in enumerate(winners):
-        amt = (base + (1 if i < extra else 0)) * LECH_STEP + (rem if i == 0 else 0)
-        if amt:
-            out.append((pid, sign * amt))
-    return out
+    units = (abs(diff) + LECH_STEP // 2) // LECH_STEP
+    if not units:
+        return []
+    k = len(winners)
+    lo, hi = winners[-1][1], winners[0][1]
+    if sign > 0:  # trần tính theo số bội 5
+        caps = [n // (LECH_STEP * LECH_MIN_SHARE) if n == lo < hi else n // LECH_STEP for _, n in winners]
+    else:
+        caps = [units] * k
+    # Chia theo tỉ lệ; ai vượt trần thì giữ ở trần, phần dư chia lại cho những người còn lại.
+    alloc, rems, active, left = [0] * k, [0] * k, set(range(k)), units
+    while active and left:
+        total = sum(winners[i][1] for i in active)
+        over = [i for i in active if left * winners[i][1] > caps[i] * total]
+        if over:
+            for i in over:
+                alloc[i] = caps[i]
+                left -= caps[i]
+                active.discard(i)
+            continue
+        for i in active:
+            alloc[i], rems[i] = divmod(left * winners[i][1], total)
+        left -= sum(alloc[i] for i in active)
+        break
+    order = sorted(range(k), key=lambda i: (-rems[i], i))
+    while left:
+        given = False
+        for i in order:
+            if left and alloc[i] < caps[i]:
+                alloc[i] += 1
+                left -= 1
+                given = True
+        if not given:
+            break
+    return [(pid, sign * a * LECH_STEP) for (pid, _), a in zip(winners, alloc) if a]
 
 
 def h_session_close(con, body, sid):
@@ -501,9 +533,9 @@ def h_session_close(con, body, sid):
         if diff:
             if not force:
                 raise ApiError(409, "Tổng dương và tổng âm chưa khớp", code="mismatch", diff=diff)
-            shares = split_diff(nets, diff)
-            if not shares:
+            if not any(n > 0 for _, n in nets):
                 raise ApiError(409, "Không có người dương để chia phần lệch", code="mismatch", diff=diff)
+            shares = split_diff(nets, diff)  # có thể rỗng: lệch dưới 3 thì không chia
             con.executemany(
                 "UPDATE entries SET adjust = ? WHERE session_id = ? AND player_id = ?",
                 [(amt, sid, pid) for pid, amt in shares],

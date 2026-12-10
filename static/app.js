@@ -108,17 +108,40 @@ function calc(s) {
   return { rows, pos, neg, diff: pos + neg, vip, cost: vip * s.unit, returned, entered, n, complete: n > 0 && entered === n };
 }
 
-/** Chia độ lệch cho người dương theo bội của 5, người dương nhiều nhất nhận trước (giống server.py).
- *  Trả về [{ name, amt }], amt > 0 là bị trừ, amt < 0 là được cộng; phần lẻ dưới 5 dồn cho người đầu. */
+/** Chia độ lệch cho người dương theo tỉ lệ số thắng, mọi phần là bội của 5 (giống split_diff trong server.py).
+ *  Bị trừ: không ai quá số mình thắng, người thắng ít nhất (khi còn người thắng nhiều hơn) tối đa 1/5 số thắng;
+ *  phần vượt trần chia tiếp theo tỉ lệ cho người còn lại, không hết thì để nguyên là lệch.
+ *  Trả về [{ name, amt }], amt > 0 là bị trừ, amt < 0 là được cộng. */
 function splitDiff(rows, diff) {
   const winners = rows.filter((r) => r.net > 0).sort((a, b) => b.net - a.net);
   if (!winners.length || !diff) return [];
-  const sign = Math.sign(diff), abs = Math.abs(diff);
-  const units = Math.floor(abs / 5), rem = abs % 5;
-  const base = Math.floor(units / winners.length), extra = units % winners.length;
-  return winners
-    .map((r, i) => ({ name: r.name, amt: sign * ((base + (i < extra ? 1 : 0)) * 5 + (i === 0 ? rem : 0)) }))
-    .filter((x) => x.amt);
+  const sign = Math.sign(diff);
+  const units = Math.floor((Math.abs(diff) + 2) / 5);
+  if (!units) return [];
+  const k = winners.length, lo = winners[k - 1].net, hi = winners[0].net;
+  const caps = winners.map((r) => (sign < 0 ? units : r.net === lo && lo < hi ? Math.floor(r.net / 25) : Math.floor(r.net / 5)));
+  const alloc = Array(k).fill(0), rems = Array(k).fill(0), active = new Set(winners.keys());
+  let left = units;
+  while (active.size && left) {
+    const total = [...active].reduce((t, i) => t + winners[i].net, 0);
+    const over = [...active].filter((i) => left * winners[i].net > caps[i] * total);
+    if (over.length) {
+      for (const i of over) { alloc[i] = caps[i]; left -= caps[i]; active.delete(i); }
+      continue;
+    }
+    for (const i of active) { alloc[i] = Math.floor((left * winners[i].net) / total); rems[i] = (left * winners[i].net) % total; }
+    left -= [...active].reduce((t, i) => t + alloc[i], 0);
+    break;
+  }
+  const order = [...winners.keys()].sort((i, j) => rems[j] - rems[i] || i - j);
+  while (left) {
+    let given = false;
+    for (const i of order) {
+      if (left && alloc[i] < caps[i]) { alloc[i]++; left--; given = true; }
+    }
+    if (!given) break;
+  }
+  return winners.map((r, i) => ({ name: r.name, amt: sign * alloc[i] * 5 })).filter((x) => x.amt);
 }
 
 /** Ghi chú phần lệch của một người: "trừ lệch 5" / "cộng lệch 5". */
@@ -1009,14 +1032,16 @@ async function closeSession() {
   }
   let force = false;
   if (c.diff !== 0) {
+    if (!c.rows.some((r) => r.net > 0)) return toast('Không có người dương để chia phần lệch', 'err');
     const shares = splitDiff(c.rows, c.diff);
-    if (!shares.length) return toast('Không có người dương để chia phần lệch', 'err');
+    const residual = c.diff - shares.reduce((t, x) => t + x.amt, 0);
     const ok = await confirmSheet({
       title: 'Tổng chưa khớp',
       message: `Tổng dương <b class="num pos">${signed(c.pos)}</b>, tổng âm <b class="num neg">${signed(c.neg)}</b>, lệch <b class="num">${signed(c.diff)}</b>.
-        Ép chốt sẽ chia phần lệch cho người dương:
+        ${shares.length ? `Ép chốt sẽ chia phần lệch cho người dương, theo tỉ lệ thắng và theo bội của 5${c.diff > 0 ? ', người thắng ít nhất bị trừ không quá 1/5 số thắng' : ''}:
         <div class="summary-box num">${shares.map((x) =>
-          `<div><span>${esc(x.name)}</span><b class="${tone(-x.amt)}">${signed(-x.amt)}</b></div>`).join('')}</div>`,
+          `<div><span>${esc(x.name)}</span><b class="${tone(-x.amt)}">${signed(-x.amt)}</b></div>`).join('')}</div>` : ''}
+        ${residual ? `Còn lệch <b class="num">${signed(residual)}</b> không chia được theo bội của 5, buổi sẽ chốt với độ lệch này.` : ''}`,
       ok: 'Chốt và chia lệch', cancel: 'Kiểm tra lại', danger: true,
     });
     if (!ok) return;
