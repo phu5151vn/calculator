@@ -340,6 +340,9 @@ html.kb-open .screen { padding-bottom: 45vh; }
 .wcard { padding: 4px 0 6px; }
 .week-picker { margin-bottom: 16px; }
 .lock-btn { margin-top: 24px; }
+.lock-note { display: flex; gap: 10px; align-items: flex-start; margin: 14px 2px 0; padding: 12px 14px; border-radius: 16px;
+  background: var(--felt-raise); color: var(--ivory-dim); font-size: 14.5px; line-height: 1.45; }
+.lock-note svg { flex: none; width: 18px; height: 18px; margin-top: 1px; color: var(--brass); }
 .wcard-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin: 0 4px; }
 .wcard-head h3 { margin: 0; font-family: var(--round); font-size: 22px; font-weight: 700; }
 .wcard-head small { font-size: 14px; color: var(--ivory-dim); white-space: nowrap; }

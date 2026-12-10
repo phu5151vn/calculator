@@ -255,13 +255,16 @@ async function ensureAuth(sub = 'Cần mã PIN để chỉnh sửa. Đóng hẳn
 }
 
 async function unlock() {
-  if (await ensureAuth('Nhập mã PIN để xem và chỉnh sửa người chơi.')) {
+  const sub = S.tab === 'players' ? 'Nhập mã PIN để xem và chỉnh sửa người chơi.' : 'Nhập mã PIN để sửa buổi này.';
+  if (await ensureAuth(sub)) {
     render();
     toast('Đã mở khoá', 'ok');
+    if (save.dirty.size) flushSave().catch(() => {});
   }
 }
 
 async function lockAuth() {
+  try { await flushSave(); } catch { /* lỗi lưu đã báo ở thanh trạng thái */ }
   try { await api('POST', '/auth/logout', {}); } catch { /* token đã hết hạn thì thôi */ }
   auth.clear();
   render();
@@ -315,7 +318,13 @@ function flushSave() {
       }
       if (!save.dirty.size) setSync('saved');
     } catch (err) {
-      if (err.status === 409 || err.status === 404) {
+      if (err.status === 401) {
+        // Phiên PIN hết hạn khi đang sửa buổi mở lại: giữ thay đổi, chờ nhập lại PIN rồi lưu.
+        ids.forEach((id) => save.dirty.add(id));
+        setSync('error');
+        toast(err.message, 'err');
+        render();
+      } else if (err.status === 409 || err.status === 404) {
         // Máy khác đã chốt/xoá buổi này: bỏ thay đổi cục bộ, lấy lại dữ liệu thật.
         setSync('saved');
         toast(err.message, 'err');
@@ -496,7 +505,7 @@ function viewSession() {
       <div class="top-left">
         ${closed
           ? `<button class="back" data-action="back">${I.back}Lịch sử</button><span class="status closed">${I.lock}Đã chốt</span>`
-          : `<span class="status"><i></i>Đang chơi</span><span id="sync" class="sync ${save.status}" data-action="retry-save">${syncHtml()}</span>`}
+          : `<span class="status ${s.reopened ? 'closed' : ''}">${s.reopened ? `${I.lock}Đang sửa` : '<i></i>Đang chơi'}</span><span id="sync" class="sync ${save.status}" data-action="retry-save">${syncHtml()}</span>`}
       </div>
       <div class="top-actions">
         <button class="icon-btn" data-action="session-menu" aria-label="Tuỳ chọn buổi">${I.more}</button>
@@ -507,6 +516,18 @@ function viewSession() {
     <div class="meta"><span>${dateLong(s.created_at)}</span>
       <button class="unit-pill" data-action="edit-session-unit" ${closed ? 'disabled' : ''} aria-label="Đổi giá 1 VIP">1 VIP = ${fmt(s.unit)}</button></div>
   </header>`;
+
+  // Buổi mở lại để sửa: chỉ sửa được khi có phiên PIN (server cũng chặn), chưa có thì chỉ xem.
+  if (!closed && s.reopened && !auth.get()) {
+    return screen(`${switcher}${head}${heroHtml(c)}
+      <div class="lock-note">${I.lock}<span>Buổi đã chốt và được mở lại để sửa. Nhập mã PIN để sửa số hoặc chốt lại.</span></div>
+      <h2 class="group-title">Người chơi <small>${c.n} người</small></h2>
+      <div class="rows">${c.rows.map((r) => `<div class="row">
+        ${avatar(r.name, 'sm')}
+        <div class="pname"><b>${esc(r.name)}</b><small class="num">${r.vip} VIP, dư cuối ${r.balance != null ? fmt(r.balance) : '—'}</small></div>
+        <span class="amount num ${r.net != null ? tone(r.net) : ''}">${r.net != null ? signed(r.net) : '—'}</span></div>`).join('')}</div>
+      <div class="btn-row"><button class="btn brass" data-action="unlock">${I.lock}Nhập mã PIN để sửa</button></div>`);
+  }
 
   if (closed) {
     const rows = [...c.rows].sort((a, b) => b.net - a.net);
@@ -966,6 +987,7 @@ function addPlayersSheet(sid) {
 async function closeSession() {
   const s = currentSession();
   if (!s || s.closed_at) return;
+  if (s.reopened && !(await ensureAuth())) return;
   const c = calc(s);
   if (!c.n) return toast('Chưa có người chơi nào', 'err');
   if (!c.complete) {
@@ -1121,7 +1143,13 @@ async function playerMenu(pid) {
 const ACTIONS = {
   tab: (b) => go(b.dataset.tab),
   retry: () => { S.loadError = null; render(); reload(); },
-  'retry-save': () => { if (save.status === 'error') flushSave().catch(() => {}); },
+  'retry-save': async () => {
+    if (save.status !== 'error') return;
+    const needAuth = [...save.dirty].some((id) => sessionById(id)?.reopened);
+    if (needAuth && !(await ensureAuth('Nhập mã PIN để lưu thay đổi.'))) return;
+    render();
+    flushSave().catch(() => {});
+  },
   back: () => go('history'),
   'view-session': (b) => go('session', +b.dataset.id),
   'pick-week': (b) => { S.weekKey = b.dataset.key; render(); },

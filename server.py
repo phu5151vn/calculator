@@ -89,7 +89,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     name       TEXT NOT NULL,
     unit       INTEGER NOT NULL,          -- giá 1 VIP của riêng buổi này
     created_at TEXT NOT NULL,
-    closed_at  TEXT
+    closed_at  TEXT,
+    reopened   INTEGER NOT NULL DEFAULT 0 -- 1 = đã từng chốt rồi mở lại: nhập số/chốt cần token
 );
 CREATE TABLE IF NOT EXISTS entries (
     session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -172,7 +173,10 @@ def init_db() -> None:
         cols = {r["name"] for r in con.execute("PRAGMA table_info(entries)")}
         if "adjust" not in cols:
             con.execute("ALTER TABLE entries ADD COLUMN adjust INTEGER NOT NULL DEFAULT 0")
-        con.execute("PRAGMA user_version = 2")
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(sessions)")}
+        if "reopened" not in cols:
+            con.execute("ALTER TABLE sessions ADD COLUMN reopened INTEGER NOT NULL DEFAULT 0")
+        con.execute("PRAGMA user_version = 3")
     finally:
         con.close()
 
@@ -210,7 +214,8 @@ def load_state(con) -> dict:
     for r in con.execute("SELECT * FROM sessions ORDER BY created_at DESC, id DESC"):
         s = {
             "id": r["id"], "name": r["name"], "unit": r["unit"],
-            "created_at": r["created_at"], "closed_at": r["closed_at"], "entries": [],
+            "created_at": r["created_at"], "closed_at": r["closed_at"], "reopened": bool(r["reopened"]),
+            "entries": [],
         }
         sessions.append(s)
         by_id[s["id"]] = s
@@ -511,7 +516,7 @@ def h_session_reopen(con, body, sid):
     sid = int(sid)
     with write_tx(con):
         get_session(con, sid)
-        con.execute("UPDATE sessions SET closed_at = NULL WHERE id = ?", (sid,))
+        con.execute("UPDATE sessions SET closed_at = NULL, reopened = 1 WHERE id = ?", (sid,))
         con.execute("UPDATE entries SET adjust = 0 WHERE session_id = ?", (sid,))
     return {"state": load_state(con)}
 
@@ -533,6 +538,8 @@ def h_auth_logout(con, body):
 #   None   : ai cũng gọi được
 #   "pin"  : body.pin phải đúng mã PIN (giới hạn số lần sai theo IP)
 #   "token": header "Authorization: Bearer <token>" phải là token còn hạn
+#   "token_if_reopened": như "token" nếu buổi (nhóm 1 của path) đã từng chốt rồi mở lại;
+#            buổi mới đang chơi thì ai cũng nhập số / chốt được
 ROUTES = [
     ("GET",    r"/api/state",                      h_state,          None),
     ("POST",   r"/api/auth/pin",                   h_auth_pin,       "pin"),
@@ -544,8 +551,8 @@ ROUTES = [
     ("POST",   r"/api/sessions",                   h_session_create, None),
     ("PATCH",  r"/api/sessions/(\d+)",             h_session_update, "token"),
     ("DELETE", r"/api/sessions/(\d+)",             h_session_delete, "token"),
-    ("PUT",    r"/api/sessions/(\d+)/entries",     h_entries,        None),
-    ("POST",   r"/api/sessions/(\d+)/close",       h_session_close,  None),
+    ("PUT",    r"/api/sessions/(\d+)/entries",     h_entries,        "token_if_reopened"),
+    ("POST",   r"/api/sessions/(\d+)/close",       h_session_close,  "token_if_reopened"),
     ("POST",   r"/api/sessions/(\d+)/reopen",      h_session_reopen, "token"),
 ]
 ROUTES = [(m, re.compile(p + r"$"), h, guard) for m, p, h, guard in ROUTES]
@@ -648,6 +655,11 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     if guard == "pin":
                         check_pin(con, body.get("pin"), self.client_ip())
+                    elif guard == "token_if_reopened":
+                        row = con.execute("SELECT reopened FROM sessions WHERE id = ?",
+                                          (int(match.group(1)),)).fetchone()
+                        if row is not None and row["reopened"]:
+                            require_token(con, self.headers.get("Authorization"))
                     elif guard == "token":
                         h = require_token(con, self.headers.get("Authorization"))
                         if handler is h_auth_logout:
