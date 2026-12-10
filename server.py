@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS entries (
     pos        INTEGER NOT NULL,
     vip        INTEGER NOT NULL,
     balance    INTEGER,                   -- NULL = chưa nhập
+    adjust     INTEGER NOT NULL DEFAULT 0, -- phần lệch chia khi ép chốt; net = dư cuối − VIP − adjust
     PRIMARY KEY (session_id, player_id)
 );
 CREATE TABLE IF NOT EXISTS settings (
@@ -149,7 +150,10 @@ def init_db() -> None:
     try:
         con.execute("PRAGMA journal_mode = WAL")
         con.executescript(SCHEMA)
-        con.execute("PRAGMA user_version = 1")
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(entries)")}
+        if "adjust" not in cols:
+            con.execute("ALTER TABLE entries ADD COLUMN adjust INTEGER NOT NULL DEFAULT 0")
+        con.execute("PRAGMA user_version = 2")
     finally:
         con.close()
 
@@ -194,7 +198,9 @@ def load_state(con) -> dict:
     for r in con.execute("SELECT * FROM entries ORDER BY session_id, pos"):
         s = by_id.get(r["session_id"])
         if s is not None:
-            s["entries"].append({"player_id": r["player_id"], "vip": r["vip"], "balance": r["balance"]})
+            s["entries"].append({
+                "player_id": r["player_id"], "vip": r["vip"], "balance": r["balance"], "adjust": r["adjust"],
+            })
     return {"settings": {"unit": get_unit(con)}, "players": players, "sessions": sessions}
 
 
@@ -341,20 +347,57 @@ def h_entries(con, body, sid):
     return {"ok": True}
 
 
+LECH_STEP = 5
+
+
+def split_diff(nets: list, diff: int) -> list:
+    """Chia độ lệch cho người dương, theo bội của 5, người dương nhiều nhất nhận trước.
+
+    nets: [(player_id, net)] theo thứ tự trong buổi. Trả về [(player_id, adjust)], tổng adjust = diff.
+    diff > 0 (dương nhiều hơn âm): người dương bị trừ; diff < 0: người dương được cộng thêm.
+    Phần lẻ dưới 5 (nếu có) dồn cho người đứng đầu.
+    """
+    winners = sorted((p for p in nets if p[1] > 0), key=lambda p: -p[1])  # sort ổn định: bằng nhau giữ thứ tự buổi
+    if not winners or not diff:
+        return []
+    sign = 1 if diff > 0 else -1
+    units, rem = divmod(abs(diff), LECH_STEP)
+    base, extra = divmod(units, len(winners))
+    out = []
+    for i, (pid, _) in enumerate(winners):
+        amt = (base + (1 if i < extra else 0)) * LECH_STEP + (rem if i == 0 else 0)
+        if amt:
+            out.append((pid, sign * amt))
+    return out
+
+
 def h_session_close(con, body, sid):
     sid = int(sid)
+    force = body.get("force") is True
     with write_tx(con):
         row = get_session(con, sid)
         require_open(row)
-        entries = con.execute("SELECT vip, balance FROM entries WHERE session_id = ?", (sid,)).fetchall()
+        entries = con.execute(
+            "SELECT player_id, vip, balance FROM entries WHERE session_id = ? ORDER BY pos", (sid,)
+        ).fetchall()
         if not entries:
             raise ApiError(409, "Buổi chưa có người chơi nào")
         missing = sum(1 for e in entries if e["balance"] is None)
         if missing:
             raise ApiError(409, f"Còn {missing} người chưa nhập số dư cuối buổi", code="missing")
-        diff = sum(e["balance"] - row["unit"] * e["vip"] for e in entries)
+        nets = [(e["player_id"], e["balance"] - row["unit"] * e["vip"]) for e in entries]
+        diff = sum(n for _, n in nets)
+        con.execute("UPDATE entries SET adjust = 0 WHERE session_id = ?", (sid,))
         if diff:
-            raise ApiError(409, "Độ lệch phải bằng 0 mới chốt được buổi", code="mismatch", diff=diff)
+            if not force:
+                raise ApiError(409, "Tổng dương và tổng âm chưa khớp", code="mismatch", diff=diff)
+            shares = split_diff(nets, diff)
+            if not shares:
+                raise ApiError(409, "Không có người dương để chia phần lệch", code="mismatch", diff=diff)
+            con.executemany(
+                "UPDATE entries SET adjust = ? WHERE session_id = ? AND player_id = ?",
+                [(amt, sid, pid) for pid, amt in shares],
+            )
         con.execute("UPDATE sessions SET closed_at = ? WHERE id = ?", (now_iso(), sid))
     return {"state": load_state(con)}
 
@@ -364,6 +407,7 @@ def h_session_reopen(con, body, sid):
     with write_tx(con):
         get_session(con, sid)
         con.execute("UPDATE sessions SET closed_at = NULL WHERE id = ?", (sid,))
+        con.execute("UPDATE entries SET adjust = 0 WHERE session_id = ?", (sid,))
     return {"state": load_state(con)}
 
 

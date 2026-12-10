@@ -88,12 +88,12 @@ function currentSession() {
   return openSessions()[0] || null;
 }
 
-/** Số liệu của một buổi. net = dư cuối − giá VIP × số VIP. */
+/** Số liệu của một buổi. net = dư cuối − giá VIP × số VIP − phần lệch được chia khi ép chốt. */
 function calc(s) {
   let pos = 0, neg = 0, vip = 0, returned = 0, entered = 0;
   const rows = s.entries.map((e) => {
     const has = e.balance != null;
-    const net = has ? e.balance - s.unit * e.vip : null;
+    const net = has ? e.balance - s.unit * e.vip - (e.adjust || 0) : null;
     vip += e.vip;
     if (has) {
       entered++;
@@ -106,6 +106,22 @@ function calc(s) {
   const n = rows.length;
   return { rows, pos, neg, diff: pos + neg, vip, cost: vip * s.unit, returned, entered, n, complete: n > 0 && entered === n };
 }
+
+/** Chia độ lệch cho người dương theo bội của 5, người dương nhiều nhất nhận trước (giống server.py).
+ *  Trả về [{ name, amt }], amt > 0 là bị trừ, amt < 0 là được cộng; phần lẻ dưới 5 dồn cho người đầu. */
+function splitDiff(rows, diff) {
+  const winners = rows.filter((r) => r.net > 0).sort((a, b) => b.net - a.net);
+  if (!winners.length || !diff) return [];
+  const sign = Math.sign(diff), abs = Math.abs(diff);
+  const units = Math.floor(abs / 5), rem = abs % 5;
+  const base = Math.floor(units / winners.length), extra = units % winners.length;
+  return winners
+    .map((r, i) => ({ name: r.name, amt: sign * ((base + (i < extra ? 1 : 0)) * 5 + (i === 0 ? rem : 0)) }))
+    .filter((x) => x.amt);
+}
+
+/** Ghi chú phần lệch của một người: "trừ lệch 5" / "cộng lệch 5". */
+const adjustText = (adj) => (adj > 0 ? `trừ lệch ${fmt(adj)}` : `cộng lệch ${fmt(-adj)}`);
 
 /** "Trưa DD/MM" nếu tạo trong 11:00–13:59, "Chiều DD/MM" nếu từ 18:00, còn lại "Buổi DD/MM". */
 function defaultSessionName(d = new Date()) {
@@ -375,7 +391,7 @@ function footHtml(c) {
 function closeHint(c) {
   if (!c.n) return 'Chưa có người chơi';
   if (!c.complete) return `Nhập đủ ${c.n} người để chốt`;
-  if (c.diff !== 0) return 'Độ lệch phải bằng 0 mới chốt được';
+  if (c.diff !== 0) return 'Đang lệch, chốt sẽ chia phần lệch cho người dương';
   return 'Đã khớp, sẵn sàng chốt';
 }
 
@@ -438,7 +454,7 @@ function viewSession() {
       <h2 class="group-title">Kết quả <small>${c.n} người</small></h2>
       <div class="rows">${rows.map((r, i) => `<div class="row">
         <span class="rank">${i + 1}</span>${avatar(r.name, 'sm')}
-        <div class="pname"><b>${esc(r.name)}</b><small class="num">${r.vip} VIP, dư cuối ${fmt(r.balance)}</small></div>
+        <div class="pname"><b>${esc(r.name)}</b><small class="num">${r.vip} VIP, dư cuối ${fmt(r.balance)}${r.adjust ? `, ${adjustText(r.adjust)}` : ''}</small></div>
         <span class="amount num ${tone(r.net)}">${signed(r.net)}</span></div>`).join('')}</div>
       <div class="btn-row">
         <button class="btn" data-action="share">${I.share}Chia sẻ</button>
@@ -451,7 +467,7 @@ function viewSession() {
     ${c.n ? `<div class="ledger">${c.rows.map((r) => playerCard(r, s)).join('')}</div>` : ''}
     <button class="add-btn" data-action="add-players">${I.userPlus}Thêm người chơi</button>
     <div class="dock"><div class="dock-inner">
-      <button class="btn brass block ${c.complete && c.diff === 0 ? '' : 'waiting'}" id="close-btn" data-action="close-session" ${c.n ? '' : 'disabled'}>${I.lock}Chốt buổi</button>
+      <button class="btn brass block ${c.complete ? '' : 'waiting'}" id="close-btn" data-action="close-session" ${c.n ? '' : 'disabled'}>${I.lock}Chốt buổi</button>
       <div class="hint" id="close-hint">${closeHint(c)}</div>
     </div></div>`, 'has-dock');
 }
@@ -598,7 +614,7 @@ function refreshLive(s) {
   set('#h-verdict', verdictHtml(c), `verdict ${state}`);
   set('#h-foot', footHtml(c));
   set('#close-hint', closeHint(c));
-  $('#close-btn')?.classList.toggle('waiting', !c.complete || c.diff !== 0);
+  $('#close-btn')?.classList.toggle('waiting', !c.complete);
   // Cập nhật bề rộng thay vì thay innerHTML để thanh cân trượt mượt (transition).
   const beam = $('#h-beam');
   if (beam) {
@@ -880,11 +896,22 @@ async function closeSession() {
     $(`.pcard[data-pid="${first.player_id}"] [data-balance]`)?.focus();
     return;
   }
+  let force = false;
   if (c.diff !== 0) {
-    toast(`Lệch ${signed(c.diff)}, độ lệch phải bằng 0 mới chốt được`, 'err');
-    return;
+    const shares = splitDiff(c.rows, c.diff);
+    if (!shares.length) return toast('Không có người dương để chia phần lệch', 'err');
+    const ok = await confirmSheet({
+      title: 'Tổng chưa khớp',
+      message: `Tổng dương <b class="num pos">${signed(c.pos)}</b>, tổng âm <b class="num neg">${signed(c.neg)}</b>, lệch <b class="num">${signed(c.diff)}</b>.
+        Ép chốt sẽ chia phần lệch cho người dương:
+        <div class="summary-box num">${shares.map((x) =>
+          `<div><span>${esc(x.name)}</span><b class="${tone(-x.amt)}">${signed(-x.amt)}</b></div>`).join('')}</div>`,
+      ok: 'Chốt và chia lệch', cancel: 'Kiểm tra lại', danger: true,
+    });
+    if (!ok) return;
+    force = true;
   }
-  const ok = await confirmSheet({
+  const ok = force || await confirmSheet({
     title: `Chốt ${s.name}?`,
     message: `<div class="summary-box num">
       <div><span>Người chơi</span><b>${c.n}</b></div>
@@ -896,11 +923,11 @@ async function closeSession() {
   if (!ok) return;
   try {
     await flushSave();
-    const r = await api('POST', `/sessions/${s.id}/close`, {});
+    const r = await api('POST', `/sessions/${s.id}/close`, { force });
     S.data = r.state;
     go('session', s.id);
-    chipRain();
-    toast('Đã chốt buổi', 'ok');
+    if (!force) chipRain();
+    toast(force ? 'Đã chốt buổi, phần lệch đã chia cho người dương' : 'Đã chốt buổi', 'ok');
   } catch (err) {
     toast(err.message, 'err');
   }
@@ -910,7 +937,7 @@ function shareText(s) {
   const c = calc(s);
   const lines = [`${s.name} — ${dateLong(s.created_at)}`, `1 VIP = ${fmt(s.unit)}`, ''];
   for (const r of [...c.rows].sort((a, b) => (b.net ?? 0) - (a.net ?? 0))) {
-    lines.push(`${r.name}: ${r.net == null ? 'chưa nhập' : signed(r.net).replace(MINUS, '-')}`);
+    lines.push(`${r.name}: ${r.net == null ? 'chưa nhập' : signed(r.net).replace(MINUS, '-')}${r.adjust ? ` (${adjustText(r.adjust)})` : ''}`);
   }
   lines.push('', `Tổng dương: ${signed(c.pos)}`, `Tổng âm: ${signed(c.neg).replace(MINUS, '-')}`,
     `Độ lệch: ${signed(c.diff).replace(MINUS, '-')}`);
