@@ -1,0 +1,1129 @@
+'use strict';
+/* Công cụ tính toán — số dư cuối buổi, âm/dương, chốt buổi, tổng tuần.
+ * Vanilla JS, không build. Toàn bộ dữ liệu nằm trên server (/api/state); client giữ một bản
+ * trong S.data, sửa trực tiếp khi nhập số rồi tự lưu (debounce) lên server. */
+
+/* ================================================================ utils */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ESC[c]);
+const MINUS = '−';
+const fmt = (n) => Math.abs(n).toLocaleString('vi-VN');
+const signed = (n) => (n > 0 ? '+' : n < 0 ? MINUS : '') + fmt(n);
+const tone = (n) => (n > 0 ? 'pos' : n < 0 ? 'neg' : 'zero');
+const pad2 = (n) => String(n).padStart(2, '0');
+const WEEKDAYS = ['Chủ nhật', 'Thứ hai', 'Thứ ba', 'Thứ tư', 'Thứ năm', 'Thứ sáu', 'Thứ bảy'];
+const dm = (d) => `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}`;
+const ymd = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const hm = (d) => `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+const dateLong = (iso) => {
+  const d = new Date(iso);
+  return `${WEEKDAYS[d.getDay()]}, ${dm(d)}/${d.getFullYear()}`;
+};
+const casefold = (s) => s.normalize('NFC').toLocaleLowerCase('vi');
+// Tìm không dấu: "phu" khớp "Phú", "duc" khớp "Đức".
+const fold = (s) => casefold(s).normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/đ/g, 'd');
+const digits = (s) => String(s).replace(/\D/g, '');
+
+const svg = (p) =>
+  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${p}</svg>`;
+const I = {
+  plus: svg('<path d="M12 5v14M5 12h14"/>'),
+  more: svg('<circle cx="5" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="19" cy="12" r="1.3" fill="currentColor"/>'),
+  x: svg('<path d="M17 7 7 17M7 7l10 10"/>'),
+  chev: svg('<path d="m9 6 6 6-6 6"/>'),
+  back: svg('<path d="m15 6-6 6 6 6"/>'),
+  down: svg('<path d="m6 9 6 6 6-6"/>'),
+  check: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),
+  lock: svg('<rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>'),
+  userPlus: svg('<path d="M15 20v-1.5a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4V20"/><circle cx="8.5" cy="7.5" r="3.5"/><path d="M19 8v6M22 11h-6"/>'),
+  share: svg('<path d="M12 3v12"/><path d="m7.5 7.5 4.5-4.5 4.5 4.5"/><path d="M5 12v6.5A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V12"/>'),
+  coins: svg('<ellipse cx="9" cy="6.5" rx="6" ry="2.8"/><path d="M3 6.5v4c0 1.5 2.7 2.8 6 2.8s6-1.3 6-2.8v-4"/><path d="M3 10.5v4c0 1.5 2.7 2.8 6 2.8.9 0 1.8-.1 2.5-.3"/><ellipse cx="17" cy="14.5" rx="4" ry="2"/><path d="M13 14.5v3.5c0 1.1 1.8 2 4 2s4-.9 4-2v-3.5"/>'),
+  tabSession: svg('<rect x="3" y="3.5" width="18" height="17" rx="4"/><path d="M7.5 9h9M7.5 13h5.5M7.5 17h3"/>'),
+  tabHistory: svg('<path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.5"/><path d="M3.5 4v4.5H8"/><path d="M12 7.5V12l3 2"/>'),
+  tabWeek: svg('<rect x="3" y="4.5" width="18" height="16.5" rx="4"/><path d="M3 9.5h18M8 2.5v4M16 2.5v4"/><path d="M7.5 13.5h2M11 13.5h2M14.5 13.5h2M7.5 17h2M11 17h2"/>'),
+  tabPlayers: svg('<path d="M16 20v-1.5a4 4 0 0 0-4-4H6.5a4 4 0 0 0-4 4V20"/><circle cx="9.2" cy="7.5" r="3.6"/><path d="M21.5 20v-1.5a4 4 0 0 0-3-3.9M15.5 4.1a3.6 3.6 0 0 1 0 6.8"/>'),
+};
+
+// Màu chip sòng bài: mỗi người một màu cố định theo tên.
+const CHIP_COLORS = ['#b8323a', '#2f5da8', '#1d1d1f', '#6b3fa0', '#c4671b', '#0f7c8c', '#8a2252', '#3d7a2e'];
+function chipColor(name) {
+  let h = 7;
+  for (const ch of casefold(name)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return CHIP_COLORS[h % CHIP_COLORS.length];
+}
+const avatar = (name, cls = '') =>
+  `<div class="avatar ${cls}" style="--c:${chipColor(name)}">${esc([...name.trim()][0] || '?')}</div>`;
+const ARROW = svg('<path d="M5 12h14M13 6l6 6-6 6"/>');
+
+/* ================================================================ state */
+
+const S = {
+  data: null,          // {settings:{unit}, players:[], sessions:[]}
+  loadError: null,
+  tab: localStorage.getItem('calc.tab') || 'session',
+  viewId: null,        // buổi đang xem ở tab "Buổi"; null = buổi đang mở mới nhất
+  animate: true,       // chỉ chạy animation vào màn khi đổi tab/đổi buổi, không phải mỗi lần render lại
+};
+const TAB_KEYS = ['session', 'history', 'weeks', 'players'];
+// URL #weeks mở thẳng tab đó; #session-12 mở buổi số 12.
+{
+  const [tab, id] = location.hash.slice(1).split('-');
+  if (TAB_KEYS.includes(tab)) S.tab = tab;
+  if (tab === 'session' && +id) S.viewId = +id;
+}
+if (!TAB_KEYS.includes(S.tab)) S.tab = 'session';
+
+const sessionById = (id) => S.data.sessions.find((s) => s.id === id);
+const playerById = (id) => S.data.players.find((p) => p.id === id);
+const pname = (id) => playerById(id)?.name ?? '?';
+const openSessions = () => S.data.sessions.filter((s) => !s.closed_at);
+
+function currentSession() {
+  if (S.viewId != null) {
+    const s = sessionById(S.viewId);
+    if (s) return s;
+    S.viewId = null;
+  }
+  return openSessions()[0] || null;
+}
+
+/** Số liệu của một buổi. net = dư cuối − giá VIP × số VIP. */
+function calc(s) {
+  let pos = 0, neg = 0, vip = 0, returned = 0, entered = 0;
+  const rows = s.entries.map((e) => {
+    const has = e.balance != null;
+    const net = has ? e.balance - s.unit * e.vip : null;
+    vip += e.vip;
+    if (has) {
+      entered++;
+      returned += e.balance;
+      if (net > 0) pos += net;
+      else neg += net;
+    }
+    return { ...e, net, name: pname(e.player_id) };
+  });
+  const n = rows.length;
+  return { rows, pos, neg, diff: pos + neg, vip, cost: vip * s.unit, returned, entered, n, complete: n > 0 && entered === n };
+}
+
+/** Gợi ý chuyển tiền: người âm nhiều nhất trả người dương nhiều nhất, lặp lại. */
+function settle(rows) {
+  const cred = rows.filter((r) => r.net > 0).map((r) => ({ name: r.name, amt: r.net }));
+  const debt = rows.filter((r) => r.net < 0).map((r) => ({ name: r.name, amt: -r.net }));
+  const out = [];
+  while (cred.length && debt.length) {
+    cred.sort((a, b) => b.amt - a.amt);
+    debt.sort((a, b) => b.amt - a.amt);
+    const c = cred[0], d = debt[0], x = Math.min(c.amt, d.amt);
+    out.push({ from: d.name, to: c.name, amt: x });
+    c.amt -= x;
+    d.amt -= x;
+    if (!c.amt) cred.shift();
+    if (!d.amt) debt.shift();
+  }
+  return out;
+}
+
+/** "Trưa DD/MM" nếu tạo trong 11:00–13:59, "Chiều DD/MM" nếu từ 18:00, còn lại "Buổi DD/MM". */
+function defaultSessionName(d = new Date()) {
+  const h = d.getHours();
+  const base = `${h >= 11 && h < 14 ? 'Trưa' : h >= 18 ? 'Chiều' : 'Buổi'} ${dm(d)}`;
+  const today = ymd(d);
+  const taken = new Set(S.data.sessions.filter((s) => ymd(new Date(s.created_at)) === today).map((s) => s.name));
+  if (!taken.has(base)) return base;
+  for (let i = 2; ; i++) if (!taken.has(`${base} (${i})`)) return `${base} (${i})`;
+}
+
+function weekStart(d) {
+  const x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  x.setDate(x.getDate() - ((x.getDay() + 6) % 7)); // tuần bắt đầu thứ hai
+  return x;
+}
+
+/** Nhóm buổi theo tuần (thứ hai → chủ nhật), tuần mới nhất trước. */
+function groupWeeks(sessions) {
+  const map = new Map();
+  for (const s of sessions) {
+    const start = weekStart(new Date(s.created_at));
+    const key = ymd(start);
+    if (!map.has(key)) map.set(key, { key, start, sessions: [] });
+    map.get(key).sessions.push(s);
+  }
+  return [...map.values()].sort((a, b) => b.start - a.start);
+}
+
+function weekLabel(w) {
+  const end = new Date(w.start);
+  end.setDate(end.getDate() + 6);
+  const range = `${dm(w.start)} – ${dm(end)}`;
+  const thisWeek = weekStart(new Date());
+  const lastWeek = new Date(thisWeek);
+  lastWeek.setDate(lastWeek.getDate() - 7);
+  if (w.key === ymd(thisWeek)) return { title: 'Tuần này', sub: range };
+  if (w.key === ymd(lastWeek)) return { title: 'Tuần trước', sub: range };
+  const year = w.start.getFullYear() !== thisWeek.getFullYear() ? String(w.start.getFullYear()) : '';
+  return { title: `Tuần ${range}`, sub: year };
+}
+
+/** Tổng của các buổi ĐÃ CHỐT trong tuần, và tổng theo từng người. */
+function weekTotals(sessions) {
+  let pos = 0, neg = 0, count = 0;
+  const per = new Map();
+  for (const s of sessions) {
+    if (!s.closed_at) continue;
+    count++;
+    const c = calc(s);
+    pos += c.pos;
+    neg += c.neg;
+    for (const r of c.rows) {
+      if (r.net == null) continue;
+      const p = per.get(r.player_id) || { name: r.name, net: 0, count: 0 };
+      p.net += r.net;
+      p.count++;
+      per.set(r.player_id, p);
+    }
+  }
+  return { pos, neg, diff: pos + neg, count, players: [...per.values()].sort((a, b) => b.net - a.net) };
+}
+
+function playCounts() {
+  const m = new Map();
+  for (const s of S.data.sessions) for (const e of s.entries) m.set(e.player_id, (m.get(e.player_id) || 0) + 1);
+  return m;
+}
+
+/* ================================================================ API + autosave */
+
+class ApiError extends Error {
+  constructor(message, status, body) {
+    super(message);
+    this.status = status;
+    this.body = body || {};
+  }
+}
+
+async function api(method, path, body) {
+  let res;
+  try {
+    res = await fetch('/api' + path, {
+      method,
+      headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      cache: 'no-store',
+      // keepalive: request lưu vẫn đi tiếp khi người dùng vuốt thoát app ngay sau khi nhập.
+      keepalive: method !== 'GET',
+    });
+  } catch {
+    throw new ApiError('Mất kết nối tới máy chủ', 0);
+  }
+  let json = {};
+  try { json = await res.json(); } catch { /* body rỗng */ }
+  if (!res.ok) throw new ApiError(json.error || `Lỗi máy chủ (${res.status})`, res.status, json);
+  return json;
+}
+
+const save = { timer: 0, dirty: new Set(), chain: Promise.resolve(), busy: 0, status: 'saved' };
+
+function syncHtml() {
+  if (save.status === 'error') return 'Chưa lưu được, chạm để thử lại';
+  if (save.status === 'saving' || save.status === 'pending') return '<i></i>Đang lưu';
+  return 'Đã lưu';
+}
+function setSync(status) {
+  save.status = status;
+  const el = $('#sync');
+  if (el) {
+    el.className = `sync ${status}`;
+    el.innerHTML = syncHtml();
+  }
+}
+
+function queueSave(id) {
+  save.dirty.add(id);
+  setSync('pending');
+  clearTimeout(save.timer);
+  save.timer = setTimeout(() => flushSave().catch(() => {}), 600);
+}
+
+/** Đẩy mọi thay đổi đang chờ lên server. Các lần gọi xếp hàng nối tiếp, không chạy song song. */
+function flushSave() {
+  clearTimeout(save.timer);
+  const run = save.chain.then(async () => {
+    if (!save.dirty.size) return;
+    const ids = [...save.dirty];
+    save.dirty.clear();
+    save.busy++;
+    setSync('saving');
+    try {
+      for (const id of ids) {
+        const s = sessionById(id);
+        if (!s || s.closed_at) continue;
+        const entries = s.entries.map((e) => ({ player_id: e.player_id, vip: e.vip, balance: e.balance }));
+        await api('PUT', `/sessions/${id}/entries`, { entries });
+      }
+      if (!save.dirty.size) setSync('saved');
+    } catch (err) {
+      if (err.status === 409 || err.status === 404) {
+        // Máy khác đã chốt/xoá buổi này: bỏ thay đổi cục bộ, lấy lại dữ liệu thật.
+        setSync('saved');
+        toast(err.message, 'err');
+        reload();
+      } else {
+        ids.forEach((id) => save.dirty.add(id));
+        setSync('error');
+        save.timer = setTimeout(() => flushSave().catch(() => {}), 5000);
+      }
+      throw err;
+    } finally {
+      save.busy--;
+    }
+  });
+  save.chain = run.catch(() => {});
+  return run;
+}
+
+/** Gọi API làm thay đổi dữ liệu: lưu phần đang gõ trước, rồi nhận state mới từ server. */
+async function mutate(method, path, body, okMsg) {
+  try {
+    await flushSave();
+    const r = await api(method, path, body);
+    if (r.state) S.data = r.state;
+    render();
+    if (okMsg) toast(okMsg, 'ok');
+    return r;
+  } catch (err) {
+    toast(err.message, 'err');
+    return null;
+  }
+}
+
+async function reload() {
+  try {
+    const r = await api('GET', '/state');
+    S.data = r.state;
+    S.loadError = null;
+  } catch (err) {
+    if (!S.data) S.loadError = err.message;
+  }
+  render();
+}
+
+/** Lấy dữ liệu mới (máy khác có thể vừa sửa) nhưng không giật màn hình khi đang nhập. */
+async function quietReload() {
+  const busy = () => save.dirty.size || save.busy || $('.sheet-wrap') || document.activeElement?.matches('input');
+  if (!S.data || busy()) return;
+  try {
+    const r = await api('GET', '/state');
+    if (busy()) return;
+    if (JSON.stringify(r.state) !== JSON.stringify(S.data)) {
+      S.data = r.state;
+      render();
+    }
+  } catch { /* bỏ qua, lần sau thử lại */ }
+}
+
+/* ================================================================ render */
+
+function render() {
+  const app = $('#app');
+  if (!S.data) {
+    app.innerHTML = S.loadError
+      ? `<div class="screen anim"><div class="empty"><div class="empty-art">${I.coins}</div>
+           <h2>Không kết nối được</h2><p>${esc(S.loadError)}</p>
+           <button class="btn brass" data-action="retry">Thử lại</button></div></div>`
+      : `<div class="boot"><div class="boot-logo">${I.coins}</div></div>`;
+    return;
+  }
+  const views = { session: viewSession, history: viewHistory, weeks: viewWeeks, players: viewPlayers };
+  app.innerHTML = views[S.tab]() + tabbar();
+  S.animate = false;
+}
+
+const screen = (html, cls = '') => `<main class="screen ${S.animate ? 'anim' : ''} ${cls}">${html}</main>`;
+
+function tabbar() {
+  const tabs = [
+    ['session', 'Buổi', I.tabSession],
+    ['history', 'Lịch sử', I.tabHistory],
+    ['weeks', 'Theo tuần', I.tabWeek],
+    ['players', 'Người chơi', I.tabPlayers],
+  ];
+  const live = openSessions().length > 0;
+  return `<nav class="tabbar"><div class="tabbar-inner">${tabs
+    .map(([k, label, icon]) => `<button class="tab ${S.tab === k ? 'on' : ''}" data-action="tab" data-tab="${k}">
+        ${icon}<span>${label}</span>${k === 'session' && live && S.tab !== 'session' ? '<i class="dot"></i>' : ''}</button>`)
+    .join('')}</div></nav>`;
+}
+
+/* ---------------------------------------------------------------- tab: Buổi */
+
+/** Cán cân: âm bên trái, dương bên phải, độ lệch ở giữa; thanh cân nghiêng theo từng số nhập. */
+function heroHtml(c) {
+  return `<section class="scale">
+    <div class="scale-row">
+      <div class="side"><span>Tổng âm</span><b class="num neg" id="h-neg">${signed(c.neg)}</b></div>
+      <div class="center"><span>Độ lệch</span><b class="num diff-val ${diffState(c)}" id="h-diff">${c.n ? signed(c.diff) : '—'}</b></div>
+      <div class="side right"><span>Tổng dương</span><b class="num pos" id="h-pos">${signed(c.pos)}</b></div>
+    </div>
+    <div class="beam" id="h-beam">${beamHtml(c)}</div>
+    <div class="verdict ${diffState(c)}" id="h-verdict">${verdictHtml(c)}</div>
+    <p class="scale-foot num" id="h-foot">${footHtml(c)}</p>
+  </section>`;
+}
+
+const diffState = (c) => (!c.complete ? 'wait' : c.diff === 0 ? 'ok' : 'bad');
+
+function beamHtml(c) {
+  const max = Math.max(c.pos, -c.neg, 1);
+  return `<i class="l" style="width:${(-c.neg / max) * 50}%"></i><i class="r" style="width:${(c.pos / max) * 50}%"></i><em></em>`;
+}
+
+function verdictHtml(c) {
+  if (!c.n) return 'Thêm người chơi để bắt đầu';
+  if (!c.complete) return `Còn ${c.n - c.entered} người chưa nhập dư cuối`;
+  if (c.diff === 0) return `${I.check}Âm và dương khớp nhau`;
+  return `Lệch ${signed(c.diff)}, kiểm tra lại số dư`;
+}
+
+function footHtml(c) {
+  return `${c.vip} VIP, vốn ${fmt(c.cost)}, dư cuối ${fmt(c.returned)}`;
+}
+
+function closeHint(c) {
+  if (!c.n) return 'Chưa có người chơi';
+  if (!c.complete) return `Nhập đủ ${c.n} người để chốt`;
+  if (c.diff !== 0) return 'Chốt được, nhưng tổng đang lệch';
+  return 'Đã khớp, sẵn sàng chốt';
+}
+
+const costText = (vip, unit) => `${vip} VIP, vốn ${fmt(vip * unit)}`;
+
+function playerCard(r, s) {
+  const has = r.balance != null;
+  return `<article class="pcard" data-pid="${r.player_id}">
+    <div class="pcard-top">
+      ${avatar(r.name)}
+      <div class="pname"><b>${esc(r.name)}</b><small class="num" data-cost>${costText(r.vip, s.unit)}</small></div>
+      <div class="net num ${has ? tone(r.net) : ''}" data-net>${has ? signed(r.net) : '—'}</div>
+    </div>
+    <div class="pcard-bottom">
+      <div class="stepper">
+        <button data-action="vip-dec" aria-label="Bớt 1 VIP" ${r.vip <= 1 ? 'disabled' : ''}>−</button>
+        <div class="val"><b class="num" data-vip>${r.vip}</b><small>VIP</small></div>
+        <button data-action="vip-inc" aria-label="Thêm 1 VIP">+</button>
+      </div>
+      <label class="money ${has ? '' : 'blank'}"><span>Dư cuối</span>
+        <input class="num" data-balance inputmode="numeric" pattern="[0-9]*" enterkeyhint="next" autocomplete="off"
+          placeholder="Nhập" value="${has ? fmt(r.balance) : ''}" aria-label="Số dư cuối buổi của ${esc(r.name)}"></label>
+      <button class="icon-btn ghost" data-action="remove-player" aria-label="Bỏ ${esc(r.name)} khỏi buổi">${I.x}</button>
+    </div>
+  </article>`;
+}
+
+function viewSession() {
+  const s = currentSession();
+  if (!s) return viewEmpty();
+  const c = calc(s);
+  const closed = !!s.closed_at;
+  const opens = openSessions();
+
+  const switcher = !closed && opens.length > 1
+    ? `<nav class="switcher">${opens.map((o) =>
+        `<button class="${o.id === s.id ? 'on' : ''}" data-action="view-session" data-id="${o.id}">${esc(o.name)}</button>`).join('')}</nav>`
+    : '';
+
+  const head = `<header class="top">
+    <div class="top-row">
+      <div class="top-left">
+        ${closed
+          ? `<button class="back" data-action="back">${I.back}Lịch sử</button><span class="status closed">${I.lock}Đã chốt</span>`
+          : `<span class="status"><i></i>Đang chơi</span><span id="sync" class="sync ${save.status}" data-action="retry-save">${syncHtml()}</span>`}
+      </div>
+      <div class="top-actions">
+        <button class="icon-btn" data-action="session-menu" aria-label="Tuỳ chọn buổi">${I.more}</button>
+        <button class="icon-btn brass" data-action="new-session" aria-label="Tạo buổi mới">${I.plus}</button>
+      </div>
+    </div>
+    <button class="title" data-action="rename-session" aria-label="Đổi tên buổi">${esc(s.name)}</button>
+    <div class="meta"><span>${dateLong(s.created_at)}</span>
+      <button class="unit-pill" data-action="edit-session-unit" ${closed ? 'disabled' : ''} aria-label="Đổi giá 1 VIP">1 VIP = ${fmt(s.unit)}</button></div>
+  </header>`;
+
+  if (closed) {
+    const rows = [...c.rows].sort((a, b) => b.net - a.net);
+    const transfers = settle(c.rows);
+    return screen(`${head}${heroHtml(c)}
+      <h2 class="group-title">Kết quả <small>${c.n} người</small></h2>
+      <div class="rows">${rows.map((r, i) => `<div class="row">
+        <span class="rank">${i + 1}</span>${avatar(r.name, 'sm')}
+        <div class="pname"><b>${esc(r.name)}</b><small class="num">${r.vip} VIP, dư cuối ${fmt(r.balance)}</small></div>
+        <span class="amount num ${tone(r.net)}">${signed(r.net)}</span></div>`).join('')}</div>
+      ${transfers.length ? `<h2 class="group-title">Ai trả ai <small>${transfers.length} lần chuyển</small></h2>
+        <div class="rows">${transfers.map((t) => `<div class="transfer">
+          <div class="who"><span>${esc(t.from)}</span>${ARROW}<span>${esc(t.to)}</span></div>
+          <span class="amount num">${fmt(t.amt)}</span></div>`).join('')}</div>` : ''}
+      <div class="btn-row">
+        <button class="btn" data-action="share">${I.share}Chia sẻ</button>
+        <button class="btn" data-action="reopen">Mở lại để sửa</button>
+      </div>`);
+  }
+
+  return screen(`${switcher}${head}${heroHtml(c)}
+    <h2 class="group-title">Người chơi <small>${c.n ? `${c.n} người` : ''}</small></h2>
+    ${c.n ? `<div class="ledger">${c.rows.map((r) => playerCard(r, s)).join('')}</div>` : ''}
+    <button class="add-btn" data-action="add-players">${I.userPlus}Thêm người chơi</button>
+    <div class="dock"><div class="dock-inner">
+      <button class="btn brass block ${c.complete ? '' : 'waiting'}" id="close-btn" data-action="close-session" ${c.n ? '' : 'disabled'}>${I.lock}Chốt buổi</button>
+      <div class="hint" id="close-hint">${closeHint(c)}</div>
+    </div></div>`, 'has-dock');
+}
+
+function viewEmpty() {
+  const recent = S.data.sessions.filter((s) => s.closed_at).slice(0, 3);
+  return screen(`<div class="empty">
+      <div class="empty-art">${I.coins}</div>
+      <h2>Chưa có buổi nào đang mở</h2>
+      <p>Buổi mới sẽ tên là “${esc(defaultSessionName())}”, đổi được khi tạo.</p>
+      <button class="btn brass" data-action="new-session">${I.plus}Tạo buổi mới</button>
+    </div>
+    ${recent.length ? `<h2 class="group-title">Gần đây</h2><div class="rows">${recent.map(sessionRow).join('')}</div>` : ''}`);
+}
+
+/* ---------------------------------------------------------------- tab: Lịch sử */
+
+function sessionRow(s) {
+  const c = calc(s);
+  const d = new Date(s.created_at);
+  return `<button class="row" data-action="view-session" data-id="${s.id}">
+    <div class="pname"><b>${esc(s.name)}</b><small>${WEEKDAYS[d.getDay()]} ${dm(d)} lúc ${hm(d)}, ${c.n} người</small></div>
+    ${s.closed_at
+      ? `<span class="amount num pos">${signed(c.pos)}</span>`
+      : '<span class="live"><i></i>Đang mở</span>'}
+    <span class="chev">${I.chev}</span></button>`;
+}
+
+function viewHistory() {
+  const head = '<header class="top"><h1 class="title">Lịch sử</h1><div class="meta">Số bên phải là tổng dương của buổi</div></header>';
+  const weeks = groupWeeks(S.data.sessions);
+  if (!weeks.length) {
+    return screen(`${head}<div class="empty"><div class="empty-art">${I.tabHistory}</div><h2>Chưa có buổi nào</h2>
+      <p>Các buổi bạn tạo sẽ hiện ở đây, nhóm theo tuần.</p><button class="btn brass" data-action="new-session">${I.plus}Tạo buổi mới</button></div>`);
+  }
+  return screen(head + weeks.map((w) => {
+    const t = weekTotals(w.sessions);
+    return `<div class="week-head"><b>${esc(weekLabel(w).title)}</b>
+        ${t.count ? `<span class="num"><span class="pos">${signed(t.pos)}</span> / <span class="neg">${signed(t.neg)}</span></span>` : ''}</div>
+      <div class="rows">${w.sessions.map(sessionRow).join('')}</div>`;
+  }).join(''));
+}
+
+/* ---------------------------------------------------------------- tab: Theo tuần */
+
+function viewWeeks() {
+  const head = '<header class="top"><h1 class="title">Theo tuần</h1><div class="meta">Thứ hai đến chủ nhật, chỉ tính buổi đã chốt</div></header>';
+  const weeks = groupWeeks(S.data.sessions);
+  if (!weeks.some((w) => w.sessions.some((s) => s.closed_at))) {
+    return screen(`${head}<div class="empty"><div class="empty-art">${I.tabWeek}</div><h2>Chưa có buổi nào được chốt</h2>
+      <p>Chốt một buổi để thấy tổng dương và tổng âm của tuần đó.</p></div>`);
+  }
+  const thisWeek = ymd(weekStart(new Date()));
+  return screen(head + weeks.map((w, idx) => {
+    const t = weekTotals(w.sessions);
+    const open = w.sessions.length - t.count;
+    const label = weekLabel(w);
+    if (!t.count && w.key !== thisWeek) return '';
+    return `<section class="wcard">
+      <div class="wcard-head"><h3>${esc(label.title)}</h3><small>${esc(label.sub)}</small></div>
+      <p class="sub">${t.count} buổi đã chốt${open ? `, ${open} buổi đang mở chưa tính` : ''}</p>
+      <div class="wstats">
+        <div class="wstat"><span>Tổng dương</span><b class="num pos">${signed(t.pos)}</b></div>
+        <div class="wstat"><span>Tổng âm</span><b class="num neg">${signed(t.neg)}</b></div>
+        <div class="wstat"><span>Độ lệch</span><b class="num ${t.diff ? 'neg' : ''}">${signed(t.diff)}</b></div>
+      </div>
+      ${t.players.length ? `<details class="more" ${idx === 0 ? 'open' : ''}>
+        <summary>Theo người chơi${I.down}</summary>
+        <div class="rows">${t.players.map((p, i) => `<div class="row">
+          <span class="rank">${i + 1}</span>${avatar(p.name, 'sm')}
+          <div class="pname"><b>${esc(p.name)}</b><small>${p.count} buổi</small></div>
+          <span class="amount num ${tone(p.net)}">${signed(p.net)}</span></div>`).join('')}</div>
+      </details>` : ''}
+    </section>`;
+  }).join(''));
+}
+
+/* ---------------------------------------------------------------- tab: Người chơi */
+
+function viewPlayers() {
+  const stats = new Map();
+  for (const s of S.data.sessions) {
+    if (!s.closed_at) continue;
+    for (const r of calc(s).rows) {
+      const st = stats.get(r.player_id) || { count: 0, net: 0 };
+      st.count++;
+      st.net += r.net ?? 0;
+      stats.set(r.player_id, st);
+    }
+  }
+  const item = (p) => {
+    const st = stats.get(p.id) || { count: 0, net: 0 };
+    return `<button class="row" data-action="player-menu" data-id="${p.id}">
+      ${avatar(p.name, 'sm')}
+      <div class="pname"><b>${esc(p.name)}</b><small>${st.count ? `${st.count} buổi đã chốt` : 'Chưa có buổi đã chốt'}</small></div>
+      ${st.count ? `<span class="amount num ${tone(st.net)}">${signed(st.net)}</span>` : ''}
+      <span class="chev">${I.chev}</span></button>`;
+  };
+  const shown = S.data.players.filter((p) => !p.hidden);
+  const hidden = S.data.players.filter((p) => p.hidden);
+  return screen(`<header class="top"><h1 class="title">Người chơi</h1></header>
+    <div class="rows">
+      <button class="row" data-action="edit-unit">
+        <div class="pname"><b>Giá 1 VIP mặc định</b><small>Dùng cho các buổi tạo mới</small></div>
+        <span class="val">${fmt(S.data.settings.unit)}</span><span class="chev">${I.chev}</span></button>
+    </div>
+    <p class="note">Mỗi buổi giữ giá VIP của riêng nó, nên đổi giá mặc định không làm sai các buổi cũ. Muốn đổi giá của buổi đang chơi, chạm vào “1 VIP = …” dưới tên buổi.</p>
+    <h2 class="group-title">Đã lưu <small>${shown.length} người</small></h2>
+    ${shown.length ? `<div class="rows">${shown.map(item).join('')}</div>`
+      : '<p class="note">Người chơi được lưu tự động khi bạn thêm họ vào một buổi.</p>'}
+    ${hidden.length ? `<details class="more"><summary>Đã ẩn (${hidden.length})${I.down}</summary>
+      <div class="rows">${hidden.map(item).join('')}</div></details>` : ''}`);
+}
+
+/* ================================================================ live update (không render lại khi đang gõ) */
+
+function refreshLive(s) {
+  const c = calc(s);
+  for (const r of c.rows) {
+    const card = $(`.pcard[data-pid="${r.player_id}"]`);
+    if (!card) continue;
+    const net = card.querySelector('[data-net]');
+    const txt = r.net == null ? '—' : signed(r.net);
+    if (net.textContent !== txt) {
+      net.textContent = txt;
+      net.className = `net num ${r.net == null ? '' : tone(r.net)} bump`;
+      setTimeout(() => net.classList.remove('bump'), 160);
+    }
+    card.querySelector('[data-vip]').textContent = r.vip;
+    card.querySelector('[data-cost]').textContent = costText(r.vip, s.unit);
+    card.querySelector('[data-action="vip-dec"]').disabled = r.vip <= 1;
+    card.querySelector('.money').classList.toggle('blank', r.balance == null);
+  }
+  const set = (id, html, cls) => {
+    const el = $(id);
+    if (!el) return;
+    el.innerHTML = html;
+    if (cls != null) el.className = cls;
+  };
+  const state = diffState(c);
+  set('#h-pos', signed(c.pos));
+  set('#h-neg', signed(c.neg));
+  set('#h-diff', c.n ? signed(c.diff) : '—', `num diff-val ${state}`);
+  set('#h-verdict', verdictHtml(c), `verdict ${state}`);
+  set('#h-foot', footHtml(c));
+  set('#close-hint', closeHint(c));
+  $('#close-btn')?.classList.toggle('waiting', !c.complete);
+  // Cập nhật bề rộng thay vì thay innerHTML để thanh cân trượt mượt (transition).
+  const beam = $('#h-beam');
+  if (beam) {
+    const max = Math.max(c.pos, -c.neg, 1);
+    beam.querySelector('.l').style.width = `${(-c.neg / max) * 50}%`;
+    beam.querySelector('.r').style.width = `${(c.pos / max) * 50}%`;
+  }
+}
+
+/* ================================================================ sheets, toast */
+
+function openSheet(html, { onClose } = {}) {
+  const wrap = document.createElement('div');
+  wrap.className = 'sheet-wrap';
+  wrap.innerHTML = `<div class="sheet-backdrop"></div>
+    <div class="sheet" role="dialog" aria-modal="true"><div class="sheet-grab"></div><div class="sheet-body">${html}</div></div>`;
+  $('#sheets').appendChild(wrap);
+  requestAnimationFrame(() => requestAnimationFrame(() => wrap.classList.add('sheet-open')));
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    if (wrap.contains(document.activeElement)) document.activeElement.blur();
+    wrap.classList.remove('sheet-open');
+    setTimeout(() => wrap.remove(), 380);
+    onClose?.();
+  };
+  wrap.querySelector('.sheet-backdrop').addEventListener('click', close);
+  return { el: wrap.querySelector('.sheet-body'), close };
+}
+
+function actionSheet(title, items) {
+  return new Promise((resolve) => {
+    let value = null;
+    const { el, close } = openSheet(
+      `${title ? `<h3>${esc(title)}</h3>` : ''}<div class="actions">
+        ${items.map((it, i) => `<button class="action ${it.cls || ''}" data-i="${i}">${it.label}</button>`).join('')}
+        <button class="action cancel" data-i="-1">Huỷ</button></div>`,
+      { onClose: () => resolve(value) });
+    el.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-i]');
+      if (!b) return;
+      const i = +b.dataset.i;
+      value = i >= 0 ? items[i].value : null;
+      close();
+    });
+  });
+}
+
+function confirmSheet({ title, message = '', ok = 'Đồng ý', cancel = 'Huỷ', danger = false }) {
+  return new Promise((resolve) => {
+    let value = false;
+    const { el, close } = openSheet(
+      `<h3>${esc(title)}</h3>${message ? `<div class="sheet-sub">${message}</div>` : ''}
+       <div class="actions"><button class="action ${danger ? 'danger' : 'brass'}" data-ok>${esc(ok)}</button>
+       <button class="action cancel" data-no>${esc(cancel)}</button></div>`,
+      { onClose: () => resolve(value) });
+    el.querySelector('[data-ok]').onclick = () => { value = true; close(); };
+    el.querySelector('[data-no]').onclick = close;
+  });
+}
+
+function promptSheet({ title, sub = '', label, value = '', numeric = false, ok = 'Lưu', placeholder = '' }) {
+  return new Promise((resolve) => {
+    let out = null;
+    const attrs = numeric ? 'inputmode="numeric" pattern="[0-9]*"' : 'autocapitalize="sentences"';
+    const { el, close } = openSheet(
+      `<h3>${esc(title)}</h3>${sub ? `<p class="sheet-sub">${sub}</p>` : ''}
+       <form><label class="field"><span>${esc(label)}</span>
+         <input class="input ${numeric ? 'num' : ''}" value="${esc(value)}" placeholder="${esc(placeholder)}" ${attrs} autocomplete="off" enterkeyhint="done"></label>
+         <div class="btn-row"><button type="button" class="btn" data-cancel>Huỷ</button><button class="btn brass">${esc(ok)}</button></div>
+       </form>`,
+      { onClose: () => resolve(out) });
+    const input = el.querySelector('input');
+    input.focus(); // gọi đồng bộ trong cú chạm thì iOS mới bật bàn phím
+    el.querySelector('[data-cancel]').onclick = close;
+    el.querySelector('form').onsubmit = (e) => {
+      e.preventDefault();
+      out = input.value;
+      close();
+    };
+  });
+}
+
+function toast(msg, kind = '') {
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => {
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 320);
+  }, 2600);
+}
+
+/** Mưa chip khi chốt buổi: khoảnh khắc chuyển động duy nhất không do thao tác trực tiếp. */
+function chipRain() {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const box = document.createElement('div');
+  box.className = 'chip-rain';
+  for (let i = 0; i < 36; i++) {
+    const p = document.createElement('i');
+    p.style.left = `${Math.random() * 100}%`;
+    p.style.background = CHIP_COLORS[i % CHIP_COLORS.length];
+    p.style.animationDuration = `${1.6 + Math.random() * 1.4}s`;
+    p.style.animationDelay = `${Math.random() * 0.3}s`;
+    p.style.setProperty('--dx', `${(Math.random() - 0.5) * 160}px`);
+    p.style.setProperty('--rot', `${Math.random() * 900 - 450}deg`);
+    box.appendChild(p);
+  }
+  document.body.appendChild(box);
+  setTimeout(() => box.remove(), 3400);
+}
+
+/* ================================================================ actions */
+
+function go(tab, viewId = null) {
+  S.tab = tab;
+  S.viewId = viewId;
+  S.animate = true;
+  localStorage.setItem('calc.tab', tab);
+  history.replaceState(null, '', `#${tab}${viewId ? `-${viewId}` : ''}`);
+  render();
+  window.scrollTo(0, 0);
+}
+
+function entryOf(pid) {
+  const s = currentSession();
+  return s ? [s, s.entries.find((e) => e.player_id === pid)] : [null, null];
+}
+
+function changeVip(pid, delta) {
+  const [s, e] = entryOf(pid);
+  if (!e || s.closed_at) return;
+  e.vip = Math.max(1, Math.min(999, e.vip + delta));
+  refreshLive(s);
+  queueSave(s.id);
+}
+
+async function removePlayer(pid) {
+  const [s, e] = entryOf(pid);
+  if (!e || s.closed_at) return;
+  if (e.balance != null) {
+    const ok = await confirmSheet({
+      title: `Bỏ ${pname(pid)} khỏi buổi?`,
+      message: `Số dư cuối đã nhập (<b class="num">${fmt(e.balance)}</b>) sẽ bị xoá. Người chơi vẫn được lưu trong danh sách.`,
+      ok: 'Bỏ khỏi buổi', danger: true,
+    });
+    if (!ok) return;
+  }
+  s.entries = s.entries.filter((x) => x.player_id !== pid);
+  render();
+  queueSave(s.id);
+}
+
+function newSessionSheet() {
+  const last = S.data.sessions[0];
+  const lastPlayers = last ? last.entries.filter((e) => playerById(e.player_id) && !playerById(e.player_id).hidden) : [];
+  let copy = lastPlayers.length > 0;
+  const opens = openSessions();
+  const { el, close } = openSheet(`<h3>Buổi mới</h3>
+    <p class="sheet-sub">${opens.length ? `Buổi “${esc(opens[0].name)}” chưa chốt, vẫn được giữ nguyên.` : 'Giữ tên mặc định hoặc đặt tên khác.'}</p>
+    <form>
+      <label class="field"><span>Tên buổi</span>
+        <input class="input" name="sname" value="${esc(defaultSessionName())}" autocomplete="off" enterkeyhint="done"></label>
+      <label class="field"><span>Giá 1 VIP</span>
+        <input class="input num" name="unit" inputmode="numeric" pattern="[0-9]*" value="${S.data.settings.unit}" autocomplete="off" enterkeyhint="done">
+        <small>Giá mặc định là ${fmt(S.data.settings.unit)}, đổi ở tab Người chơi</small></label>
+      ${lastPlayers.length ? `<button type="button" class="toggle ${copy ? 'on' : ''}" data-toggle>
+        <div class="t-main"><b>Mời lại ${lastPlayers.length} người buổi trước</b>
+        <small>${esc(lastPlayers.map((e) => pname(e.player_id)).join(', '))}</small></div><div class="switch"></div></button>` : ''}
+      <div class="btn-row"><button type="button" class="btn" data-cancel>Huỷ</button><button class="btn brass">Tạo buổi</button></div>
+    </form>`);
+  const toggle = el.querySelector('[data-toggle]');
+  if (toggle) toggle.onclick = () => { copy = !copy; toggle.classList.toggle('on', copy); };
+  el.querySelector('[data-cancel]').onclick = close;
+  el.querySelector('form').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const name = f.elements.sname.value.trim() || defaultSessionName();
+    const unit = Number(digits(f.elements.unit.value));
+    if (!unit) return toast('Giá 1 VIP phải lớn hơn 0', 'err');
+    close();
+    const r = await mutate('POST', '/sessions', { name, unit, copy_players_from: copy ? last.id : null });
+    if (r) go('session', r.session_id);
+  };
+}
+
+function addPlayersSheet(sid) {
+  const counts = playCounts();
+  const selected = new Set();
+  const { el, close } = openSheet(`<h3>Thêm người chơi</h3>
+    <p class="sheet-sub">Chọn người đã lưu, hoặc gõ tên mới rồi bấm “Tạo”.</p>
+    <input class="input" data-q placeholder="Tìm hoặc nhập tên mới" autocomplete="off" autocorrect="off" autocapitalize="words" enterkeyhint="done">
+    <div class="chips" data-chips></div>
+    <div class="btn-row"><button class="btn brass block" data-add disabled>Chọn người chơi</button></div>`);
+  const q = el.querySelector('[data-q]');
+  const chips = el.querySelector('[data-chips]');
+  const addBtn = el.querySelector('[data-add]');
+
+  const draw = () => {
+    const s = sessionById(sid);
+    if (!s) return close();
+    const inSession = new Set(s.entries.map((e) => e.player_id));
+    const raw = q.value.trim().replace(/\s+/g, ' ');
+    const term = fold(raw);
+    const exact = S.data.players.some((p) => casefold(p.name) === casefold(raw));
+    const cands = S.data.players
+      .filter((p) => !inSession.has(p.id) && (term ? fold(p.name).includes(term) : !p.hidden || selected.has(p.id)))
+      .sort((a, b) => (counts.get(b.id) || 0) - (counts.get(a.id) || 0) || a.name.localeCompare(b.name, 'vi'));
+    let html = cands.map((p) =>
+      `<button class="chip-btn ${selected.has(p.id) ? 'on' : ''}" data-pid="${p.id}">${avatar(p.name)}${esc(p.name)}</button>`).join('');
+    if (raw && !exact) html = `<button class="chip-btn new" data-new>${I.plus}Tạo “${esc(raw)}”</button>` + html;
+    const emptyMsg = raw ? 'Người này đã có trong buổi.'
+      : S.data.players.length ? 'Mọi người đã lưu đều đang trong buổi. Gõ tên để thêm người mới.'
+      : 'Chưa có ai được lưu. Gõ tên để tạo người chơi đầu tiên.';
+    chips.innerHTML = html || `<div class="chips-empty">${emptyMsg}</div>`;
+    addBtn.disabled = !selected.size;
+    addBtn.textContent = selected.size ? `Thêm ${selected.size} người` : 'Chọn người chơi';
+    return { raw, exact, cands };
+  };
+
+  const create = async (raw) => {
+    if (!raw) return;
+    try {
+      await flushSave();
+      const r = await api('POST', '/players', { name: raw });
+      S.data.players = r.state.players; // chỉ nhận danh sách người chơi, không đè buổi đang sửa
+      selected.add(r.player_id);
+      q.value = '';
+      draw();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  };
+
+  q.addEventListener('input', draw);
+  q.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const { raw, exact, cands } = draw();
+    if (raw && !exact) create(raw);
+    else if (cands.length === 1) { selected.add(cands[0].id); q.value = ''; draw(); }
+  });
+  chips.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.hasAttribute('data-new')) return create(q.value.trim().replace(/\s+/g, ' '));
+    const pid = +b.dataset.pid;
+    if (selected.has(pid)) selected.delete(pid);
+    else selected.add(pid);
+    draw();
+  });
+  addBtn.onclick = () => {
+    const s = sessionById(sid);
+    if (!s || !selected.size) return;
+    const have = new Set(s.entries.map((e) => e.player_id));
+    for (const pid of selected) if (!have.has(pid)) s.entries.push({ player_id: pid, vip: 1, balance: null });
+    close();
+    render();
+    queueSave(sid);
+    flushSave().catch(() => {});
+  };
+  draw();
+}
+
+async function closeSession() {
+  const s = currentSession();
+  if (!s || s.closed_at) return;
+  const c = calc(s);
+  if (!c.n) return toast('Chưa có người chơi nào', 'err');
+  if (!c.complete) {
+    toast(`Còn ${c.n - c.entered} người chưa nhập dư cuối`, 'err');
+    const first = c.rows.find((r) => r.balance == null);
+    $(`.pcard[data-pid="${first.player_id}"] [data-balance]`)?.focus();
+    return;
+  }
+  let force = false;
+  if (c.diff !== 0) {
+    const ok = await confirmSheet({
+      title: 'Tổng chưa khớp',
+      message: `Tổng dương <b class="num pos">${signed(c.pos)}</b>, tổng âm <b class="num neg">${signed(c.neg)}</b>, lệch <b class="num">${signed(c.diff)}</b>.
+        Thường là nhập nhầm một số dư hoặc số VIP. Kiểm tra lại trước khi chốt.`,
+      ok: 'Vẫn chốt', cancel: 'Kiểm tra lại', danger: true,
+    });
+    if (!ok) return;
+    force = true;
+  } else {
+    const ok = await confirmSheet({
+      title: `Chốt ${s.name}?`,
+      message: `<div class="summary-box num">
+        <div><span>Người chơi</span><b>${c.n}</b></div>
+        <div><span>Tổng dương</span><b class="pos">${signed(c.pos)}</b></div>
+        <div><span>Tổng âm</span><b class="neg">${signed(c.neg)}</b></div>
+        <div><span>Độ lệch</span><b>0 ✓</b></div></div>`,
+      ok: 'Chốt buổi',
+    });
+    if (!ok) return;
+  }
+  try {
+    await flushSave();
+    const r = await api('POST', `/sessions/${s.id}/close`, { force });
+    S.data = r.state;
+    go('session', s.id);
+    if (!force) chipRain();
+    toast('Đã chốt buổi', 'ok');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function shareText(s) {
+  const c = calc(s);
+  const lines = [`${s.name} — ${dateLong(s.created_at)}`, `1 VIP = ${fmt(s.unit)}`, ''];
+  for (const r of [...c.rows].sort((a, b) => (b.net ?? 0) - (a.net ?? 0))) {
+    lines.push(`${r.name}: ${r.net == null ? 'chưa nhập' : signed(r.net).replace(MINUS, '-')}`);
+  }
+  lines.push('', `Tổng dương: ${signed(c.pos)}`, `Tổng âm: ${signed(c.neg).replace(MINUS, '-')}`,
+    `Độ lệch: ${signed(c.diff).replace(MINUS, '-')}`);
+  const t = settle(c.rows);
+  if (t.length) lines.push('', 'Ai trả ai:', ...t.map((x) => `${x.from} → ${x.to}: ${fmt(x.amt)}`));
+  return lines.join('\n');
+}
+
+async function share(s) {
+  const text = shareText(s);
+  if (navigator.share) {
+    try { await navigator.share({ title: s.name, text }); } catch { /* người dùng huỷ */ }
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Đã chép kết quả', 'ok');
+  } catch {
+    toast('Không chép được', 'err');
+  }
+}
+
+async function sessionMenu() {
+  const s = currentSession();
+  if (!s) return;
+  const closed = !!s.closed_at;
+  const items = [{ label: 'Đổi tên buổi', value: 'rename' }];
+  if (!closed) items.push({ label: `Đổi giá 1 VIP (đang ${fmt(s.unit)})`, value: 'unit' });
+  items.push({ label: 'Chia sẻ kết quả', value: 'share' });
+  if (closed) items.push({ label: 'Mở lại để sửa', value: 'reopen' });
+  items.push({ label: 'Xoá buổi', value: 'delete', cls: 'danger' });
+  const v = await actionSheet(s.name, items);
+  if (v === 'rename') renameSession(s);
+  else if (v === 'unit') editSessionUnit(s);
+  else if (v === 'share') share(s);
+  else if (v === 'reopen') reopen(s);
+  else if (v === 'delete') {
+    const ok = await confirmSheet({
+      title: `Xoá ${s.name}?`,
+      message: closed ? 'Buổi đã chốt sẽ biến mất khỏi lịch sử và tổng tuần. Không hoàn tác được.' : 'Mọi số đã nhập của buổi này sẽ mất.',
+      ok: 'Xoá buổi', danger: true,
+    });
+    if (ok && (await mutate('DELETE', `/sessions/${s.id}`, undefined, 'Đã xoá buổi'))) go(closed ? 'history' : 'session');
+  }
+}
+
+async function renameSession(s) {
+  const name = await promptSheet({ title: 'Đổi tên buổi', label: 'Tên buổi', value: s.name });
+  if (name != null && name.trim() && name.trim() !== s.name) await mutate('PATCH', `/sessions/${s.id}`, { name: name.trim() });
+}
+
+async function editSessionUnit(s) {
+  const v = await promptSheet({
+    title: 'Giá 1 VIP của buổi này', sub: `Số âm/dương của mọi người trong “${esc(s.name)}” sẽ tính lại theo giá mới.`,
+    label: 'Giá 1 VIP', value: String(s.unit), numeric: true,
+  });
+  if (v == null) return;
+  const unit = Number(digits(v));
+  if (!unit) return toast('Giá 1 VIP phải lớn hơn 0', 'err');
+  if (unit !== s.unit) await mutate('PATCH', `/sessions/${s.id}`, { unit }, `1 VIP = ${fmt(unit)}`);
+}
+
+async function reopen(s) {
+  const ok = await confirmSheet({
+    title: `Mở lại ${s.name}?`,
+    message: 'Buổi sẽ tạm không được tính vào tổng tuần cho tới khi chốt lại.',
+    ok: 'Mở lại để sửa',
+  });
+  if (ok && (await mutate('POST', `/sessions/${s.id}/reopen`))) go('session', s.id);
+}
+
+async function editDefaultUnit() {
+  const v = await promptSheet({
+    title: 'Giá 1 VIP mặc định', sub: 'Áp dụng cho các buổi tạo sau này. Các buổi đã có giữ nguyên giá của mình.',
+    label: 'Giá 1 VIP', value: String(S.data.settings.unit), numeric: true,
+  });
+  if (v == null) return;
+  const unit = Number(digits(v));
+  if (!unit) return toast('Giá 1 VIP phải lớn hơn 0', 'err');
+  await mutate('PUT', '/settings', { unit }, `Mặc định 1 VIP = ${fmt(unit)}`);
+}
+
+async function playerMenu(pid) {
+  const p = playerById(pid);
+  if (!p) return;
+  const v = await actionSheet(p.name, [
+    { label: 'Đổi tên', value: 'rename' },
+    { label: p.hidden ? 'Hiện lại trong gợi ý' : 'Ẩn khỏi gợi ý', value: 'hide' },
+  ]);
+  if (v === 'rename') {
+    const name = await promptSheet({ title: 'Đổi tên người chơi', sub: 'Tên mới hiện ở cả các buổi cũ.', label: 'Tên', value: p.name });
+    if (name != null && name.trim() && name.trim() !== p.name) await mutate('PATCH', `/players/${pid}`, { name: name.trim() });
+  } else if (v === 'hide') {
+    await mutate('PATCH', `/players/${pid}`, { hidden: !p.hidden }, p.hidden ? 'Đã hiện lại' : 'Đã ẩn, lịch sử vẫn giữ nguyên');
+  }
+}
+
+/* ================================================================ events */
+
+const ACTIONS = {
+  tab: (b) => go(b.dataset.tab),
+  retry: () => { S.loadError = null; render(); reload(); },
+  'retry-save': () => { if (save.status === 'error') flushSave().catch(() => {}); },
+  back: () => go('history'),
+  'view-session': (b) => go('session', +b.dataset.id),
+  'new-session': () => newSessionSheet(),
+  'session-menu': () => sessionMenu(),
+  'rename-session': () => { const s = currentSession(); if (s) renameSession(s); },
+  'add-players': () => { const s = currentSession(); if (s) addPlayersSheet(s.id); },
+  'vip-inc': (b, pid) => changeVip(pid, +1),
+  'vip-dec': (b, pid) => changeVip(pid, -1),
+  'remove-player': (b, pid) => removePlayer(pid),
+  'close-session': () => closeSession(),
+  share: () => { const s = currentSession(); if (s) share(s); },
+  reopen: () => { const s = currentSession(); if (s) reopen(s); },
+  'edit-unit': () => editDefaultUnit(),
+  'edit-session-unit': () => { const s = currentSession(); if (s && !s.closed_at) editSessionUnit(s); },
+  'player-menu': (b) => playerMenu(+b.dataset.id),
+};
+
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-action]');
+  if (!b || !$('#app').contains(b) || b.disabled) return;
+  const card = b.closest('.pcard');
+  ACTIONS[b.dataset.action]?.(b, card ? +card.dataset.pid : null);
+});
+
+// Nhập số dư: cập nhật âm/dương ngay khi gõ, không render lại để bàn phím không bị đóng.
+document.addEventListener('input', (e) => {
+  const input = e.target;
+  if (!input.matches('[data-balance]')) return;
+  const [s, entry] = entryOf(+input.closest('.pcard').dataset.pid);
+  if (!entry || s.closed_at) return;
+  const d = digits(input.value).slice(0, 13);
+  if (input.value !== d) input.value = d;
+  entry.balance = d === '' ? null : Number(d);
+  refreshLive(s);
+  queueSave(s.id);
+});
+
+// Khi đang sửa thì hiện số thô (1030), rời ô thì hiện có dấu chấm (1.030).
+document.addEventListener('focusin', (e) => {
+  if (e.target.matches('[data-balance]')) e.target.value = digits(e.target.value);
+});
+document.addEventListener('focusout', (e) => {
+  const input = e.target;
+  if (!input.matches('[data-balance]')) return;
+  const d = digits(input.value);
+  input.value = d === '' ? '' : fmt(Number(d));
+});
+
+// Enter trên bàn phím số ("Tiếp") nhảy sang ô của người kế tiếp.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || !e.target.matches('[data-balance]')) return;
+  e.preventDefault();
+  const all = [...document.querySelectorAll('[data-balance]')];
+  const next = all[all.indexOf(e.target) + 1];
+  if (next) next.focus();
+  else e.target.blur();
+});
+
+// Bàn phím iOS không thu nhỏ layout viewport: tự đo để đẩy bottom sheet lên trên bàn phím.
+if (window.visualViewport) {
+  const vv = window.visualViewport;
+  const update = () => {
+    const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+    document.documentElement.style.setProperty('--kb', `${kb}px`);
+    document.documentElement.classList.toggle('kb-open', kb > 80);
+  };
+  vv.addEventListener('resize', update);
+  vv.addEventListener('scroll', update);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') flushSave().catch(() => {});
+  else quietReload();
+});
+setInterval(() => { if (document.visibilityState === 'visible') quietReload(); }, 20000);
+
+window.addEventListener('beforeunload', (e) => {
+  if (save.dirty.size || save.busy) {
+    flushSave().catch(() => {});
+    e.preventDefault();
+  }
+});
+
+render();
+reload();

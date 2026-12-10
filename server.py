@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""Công cụ tính toán.
+
+Ghi số dư cuối buổi của từng người chơi, tính âm/dương, chốt buổi, tổng hợp theo tuần.
+
+Chỉ dùng thư viện chuẩn (http.server + sqlite3): image không cần pip install,
+không có dependency nào phải theo dõi bản vá.
+
+Không có đăng nhập: ai có link là dùng được (công cụ tính toán, chủ ý giữ đơn giản).
+
+Chạy:
+    CALC_DB=./data/calculator.db python server.py
+Backup nhất quán (dùng SQLite backup API, an toàn khi app đang ghi), xuất ra stdout:
+    python server.py backup > calculator.db
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import sqlite3
+import sys
+import tempfile
+import unicodedata
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+DB_PATH = os.environ.get("CALC_DB", "/data/calculator.db")
+STATIC_DIR = Path(os.environ.get("CALC_STATIC", Path(__file__).with_name("static"))).resolve()
+HOST = os.environ.get("HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT", "8080"))
+
+DEFAULT_UNIT = 200
+MAX_BODY = 256 * 1024
+MAX_VIP = 999
+MAX_MONEY = 10**12
+MAX_ENTRIES = 60
+NAME_MAX = 40
+
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".webmanifest": "application/manifest+json",
+}
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+    "X-Frame-Options": "DENY",
+    # style 'unsafe-inline' vì giao diện gán màu avatar qua thuộc tính style.
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; manifest-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'"
+    ),
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS players (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    name_key   TEXT NOT NULL UNIQUE,      -- casefold, để "Phú" và "phú" là một người
+    created_at TEXT NOT NULL,
+    hidden     INTEGER NOT NULL DEFAULT 0 -- ẩn khỏi gợi ý, giữ nguyên lịch sử
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    unit       INTEGER NOT NULL,          -- giá 1 VIP của riêng buổi này
+    created_at TEXT NOT NULL,
+    closed_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS entries (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    player_id  INTEGER NOT NULL REFERENCES players(id),
+    pos        INTEGER NOT NULL,
+    vip        INTEGER NOT NULL,
+    balance    INTEGER,                   -- NULL = chưa nhập
+    PRIMARY KEY (session_id, player_id)
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS entries_player ON entries(player_id);
+"""
+
+
+# ---------------------------------------------------------------- helpers
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str, **extra):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.extra = extra
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def clean_name(value, what: str = "Tên") -> str:
+    if not isinstance(value, str):
+        raise ApiError(400, f"{what} không hợp lệ")
+    name = " ".join(unicodedata.normalize("NFC", value).split())
+    if not name:
+        raise ApiError(400, f"{what} không được để trống")
+    if len(name) > NAME_MAX:
+        raise ApiError(400, f"{what} dài quá {NAME_MAX} ký tự")
+    return name
+
+
+def name_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def as_int(value, lo: int, hi: int, what: str, allow_none: bool = False):
+    if value is None and allow_none:
+        return None
+    # bool là con của int trong Python: true không được hiểu thành 1.
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ApiError(400, f"{what} phải là số nguyên")
+    if not lo <= value <= hi:
+        raise ApiError(400, f"{what} phải trong khoảng {lo}–{hi}")
+    return value
+
+
+# ---------------------------------------------------------------- database
+
+def connect() -> sqlite3.Connection:
+    con = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
+    con.execute("PRAGMA busy_timeout = 10000")
+    return con
+
+
+def init_db() -> None:
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    con = connect()
+    try:
+        con.execute("PRAGMA journal_mode = WAL")
+        con.executescript(SCHEMA)
+        con.execute("PRAGMA user_version = 1")
+    finally:
+        con.close()
+
+
+class write_tx:
+    """BEGIN IMMEDIATE: giữ khoá ghi ngay từ đầu, hai request ghi đồng thời không đè nhau."""
+
+    def __init__(self, con: sqlite3.Connection):
+        self.con = con
+
+    def __enter__(self):
+        self.con.execute("BEGIN IMMEDIATE")
+        return self.con
+
+    def __exit__(self, exc_type, *_):
+        self.con.execute("ROLLBACK" if exc_type else "COMMIT")
+        return False
+
+
+def get_unit(con) -> int:
+    row = con.execute("SELECT value FROM settings WHERE key = 'unit'").fetchone()
+    try:
+        return int(row["value"]) if row else DEFAULT_UNIT
+    except ValueError:
+        return DEFAULT_UNIT
+
+
+def load_state(con) -> dict:
+    players = [
+        {"id": r["id"], "name": r["name"], "hidden": bool(r["hidden"]), "created_at": r["created_at"]}
+        for r in con.execute("SELECT * FROM players ORDER BY name_key")
+    ]
+    sessions = []
+    by_id = {}
+    for r in con.execute("SELECT * FROM sessions ORDER BY created_at DESC, id DESC"):
+        s = {
+            "id": r["id"], "name": r["name"], "unit": r["unit"],
+            "created_at": r["created_at"], "closed_at": r["closed_at"], "entries": [],
+        }
+        sessions.append(s)
+        by_id[s["id"]] = s
+    for r in con.execute("SELECT * FROM entries ORDER BY session_id, pos"):
+        s = by_id.get(r["session_id"])
+        if s is not None:
+            s["entries"].append({"player_id": r["player_id"], "vip": r["vip"], "balance": r["balance"]})
+    return {"settings": {"unit": get_unit(con)}, "players": players, "sessions": sessions}
+
+
+def get_session(con, sid: int):
+    row = con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+    if row is None:
+        raise ApiError(404, "Không tìm thấy buổi này")
+    return row
+
+
+def require_open(row) -> None:
+    if row["closed_at"]:
+        raise ApiError(409, "Buổi đã chốt. Mở lại buổi trước khi sửa.", code="closed")
+
+
+# ---------------------------------------------------------------- API handlers
+# Mỗi handler nhận (con, body, *path_args) và trả về dict JSON.
+
+def h_state(con, body):
+    return {"state": load_state(con)}
+
+
+def h_settings(con, body):
+    unit = as_int(body.get("unit"), 1, MAX_MONEY, "Giá 1 VIP")
+    with write_tx(con):
+        con.execute(
+            "INSERT INTO settings(key, value) VALUES('unit', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(unit),),
+        )
+    return {"state": load_state(con)}
+
+
+def h_player_create(con, body):
+    name = clean_name(body.get("name"))
+    key = name_key(name)
+    with write_tx(con):
+        row = con.execute("SELECT id FROM players WHERE name_key = ?", (key,)).fetchone()
+        if row:
+            # Trùng tên (không phân biệt hoa thường) thì dùng lại người cũ, bỏ ẩn nếu đang ẩn.
+            pid = row["id"]
+            con.execute("UPDATE players SET hidden = 0 WHERE id = ?", (pid,))
+        else:
+            pid = con.execute(
+                "INSERT INTO players(name, name_key, created_at) VALUES(?, ?, ?)",
+                (name, key, now_iso()),
+            ).lastrowid
+    return {"state": load_state(con), "player_id": pid}
+
+
+def h_player_update(con, body, pid):
+    pid = int(pid)
+    with write_tx(con):
+        if con.execute("SELECT 1 FROM players WHERE id = ?", (pid,)).fetchone() is None:
+            raise ApiError(404, "Không tìm thấy người chơi")
+        if "name" in body:
+            name = clean_name(body["name"])
+            key = name_key(name)
+            clash = con.execute(
+                "SELECT name FROM players WHERE name_key = ? AND id != ?", (key, pid)
+            ).fetchone()
+            if clash:
+                raise ApiError(409, f"Đã có người chơi tên “{clash['name']}”")
+            con.execute("UPDATE players SET name = ?, name_key = ? WHERE id = ?", (name, key, pid))
+        if "hidden" in body:
+            if not isinstance(body["hidden"], bool):
+                raise ApiError(400, "hidden phải là true/false")
+            con.execute("UPDATE players SET hidden = ? WHERE id = ?", (int(body["hidden"]), pid))
+    return {"state": load_state(con)}
+
+
+def h_session_create(con, body):
+    name = clean_name(body.get("name"), "Tên buổi")
+    unit = body.get("unit")
+    with write_tx(con):
+        unit = get_unit(con) if unit is None else as_int(unit, 1, MAX_MONEY, "Giá 1 VIP")
+        sid = con.execute(
+            "INSERT INTO sessions(name, unit, created_at) VALUES(?, ?, ?)",
+            (name, unit, now_iso()),
+        ).lastrowid
+        # Tuỳ chọn: mời lại danh sách người chơi của một buổi trước, VIP về 1, chưa có số dư.
+        src = body.get("copy_players_from")
+        if src is not None:
+            src = as_int(src, 1, 2**62, "copy_players_from")
+            con.execute(
+                "INSERT INTO entries(session_id, player_id, pos, vip, balance) "
+                "SELECT ?, e.player_id, e.pos, 1, NULL FROM entries e "
+                "JOIN players p ON p.id = e.player_id "
+                "WHERE e.session_id = ? AND p.hidden = 0",
+                (sid, src),
+            )
+    return {"state": load_state(con), "session_id": sid}
+
+
+def h_session_update(con, body, sid):
+    sid = int(sid)
+    with write_tx(con):
+        row = get_session(con, sid)
+        if "name" in body:
+            con.execute("UPDATE sessions SET name = ? WHERE id = ?",
+                        (clean_name(body["name"], "Tên buổi"), sid))
+        if "unit" in body:
+            require_open(row)
+            con.execute("UPDATE sessions SET unit = ? WHERE id = ?",
+                        (as_int(body["unit"], 1, MAX_MONEY, "Giá 1 VIP"), sid))
+    return {"state": load_state(con)}
+
+
+def h_session_delete(con, body, sid):
+    sid = int(sid)
+    with write_tx(con):
+        get_session(con, sid)
+        con.execute("DELETE FROM sessions WHERE id = ?", (sid,))
+    return {"state": load_state(con)}
+
+
+def h_entries(con, body, sid):
+    sid = int(sid)
+    items = body.get("entries")
+    if not isinstance(items, list) or len(items) > MAX_ENTRIES:
+        raise ApiError(400, "Danh sách người chơi không hợp lệ")
+    rows, seen = [], set()
+    for i, it in enumerate(items):
+        if not isinstance(it, dict):
+            raise ApiError(400, "Danh sách người chơi không hợp lệ")
+        pid = as_int(it.get("player_id"), 1, 2**62, "player_id")
+        if pid in seen:
+            continue
+        seen.add(pid)
+        rows.append((sid, pid, i,
+                     as_int(it.get("vip"), 1, MAX_VIP, "Số VIP"),
+                     as_int(it.get("balance"), 0, MAX_MONEY, "Số dư cuối buổi", allow_none=True)))
+    with write_tx(con):
+        require_open(get_session(con, sid))
+        if seen:
+            marks = ",".join("?" * len(seen))
+            found = con.execute(f"SELECT COUNT(*) FROM players WHERE id IN ({marks})", tuple(seen)).fetchone()[0]
+            if found != len(seen):
+                raise ApiError(400, "Có người chơi không tồn tại")
+        con.execute("DELETE FROM entries WHERE session_id = ?", (sid,))
+        con.executemany(
+            "INSERT INTO entries(session_id, player_id, pos, vip, balance) VALUES(?, ?, ?, ?, ?)", rows
+        )
+    return {"ok": True}
+
+
+def h_session_close(con, body, sid):
+    sid = int(sid)
+    force = body.get("force") is True
+    with write_tx(con):
+        row = get_session(con, sid)
+        require_open(row)
+        entries = con.execute("SELECT vip, balance FROM entries WHERE session_id = ?", (sid,)).fetchall()
+        if not entries:
+            raise ApiError(409, "Buổi chưa có người chơi nào")
+        missing = sum(1 for e in entries if e["balance"] is None)
+        if missing:
+            raise ApiError(409, f"Còn {missing} người chưa nhập số dư cuối buổi", code="missing")
+        diff = sum(e["balance"] - row["unit"] * e["vip"] for e in entries)
+        if diff and not force:
+            raise ApiError(409, "Tổng dương và tổng âm chưa khớp", code="mismatch", diff=diff)
+        con.execute("UPDATE sessions SET closed_at = ? WHERE id = ?", (now_iso(), sid))
+    return {"state": load_state(con)}
+
+
+def h_session_reopen(con, body, sid):
+    sid = int(sid)
+    with write_tx(con):
+        get_session(con, sid)
+        con.execute("UPDATE sessions SET closed_at = NULL WHERE id = ?", (sid,))
+    return {"state": load_state(con)}
+
+
+ROUTES = [
+    ("GET",    r"/api/state",                      h_state),
+    ("PUT",    r"/api/settings",                   h_settings),
+    ("POST",   r"/api/players",                    h_player_create),
+    ("PATCH",  r"/api/players/(\d+)",              h_player_update),
+    ("POST",   r"/api/sessions",                   h_session_create),
+    ("PATCH",  r"/api/sessions/(\d+)",             h_session_update),
+    ("DELETE", r"/api/sessions/(\d+)",             h_session_delete),
+    ("PUT",    r"/api/sessions/(\d+)/entries",     h_entries),
+    ("POST",   r"/api/sessions/(\d+)/close",       h_session_close),
+    ("POST",   r"/api/sessions/(\d+)/reopen",      h_session_reopen),
+]
+ROUTES = [(m, re.compile(p + r"$"), h) for m, p, h in ROUTES]
+
+
+# ---------------------------------------------------------------- HTTP
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "calculator"
+    sys_version = ""
+
+    # -- plumbing
+
+    def client_ip(self) -> str:
+        # Chạy sau reverse proxy: địa chỉ socket là của proxy, IP thật nằm trong header.
+        ip = self.headers.get("CF-Connecting-IP") or ""
+        if not ip:
+            ip = (self.headers.get("X-Forwarded-For") or "").split(",")[0]
+        return ip.strip() or self.client_address[0]
+
+    def send(self, status: int, body: bytes, ctype: str, headers: dict | None = None, head_only=False):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def send_json(self, status: int, obj) -> None:
+        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
+        self.send(status, body, "application/json; charset=utf-8", {"Cache-Control": "no-store"})
+
+    def read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            raise ApiError(413, "Dữ liệu gửi lên quá lớn")
+        if length == 0:
+            return {}
+        try:
+            body = json.loads(self.rfile.read(length))
+        except (ValueError, UnicodeDecodeError):
+            raise ApiError(400, "JSON không hợp lệ")
+        if not isinstance(body, dict):
+            raise ApiError(400, "JSON phải là object")
+        return body
+
+    def log_message(self, fmt, *args):
+        if self.path.startswith("/healthz"):
+            return
+        sys.stderr.write(f"[{datetime.now():%H:%M:%S}] {self.client_ip()} {fmt % args}\n")
+
+    # -- verbs
+
+    def do_GET(self):
+        self.dispatch("GET")
+
+    def do_HEAD(self):
+        self.dispatch("HEAD")
+
+    def do_POST(self):
+        self.dispatch("POST")
+
+    def do_PUT(self):
+        self.dispatch("PUT")
+
+    def do_PATCH(self):
+        self.dispatch("PATCH")
+
+    def do_DELETE(self):
+        self.dispatch("DELETE")
+
+    def dispatch(self, method: str) -> None:
+        path = urlsplit(self.path).path
+        try:
+            if path == "/healthz":
+                return self.send(200, b"ok\n", "text/plain", {"Cache-Control": "no-store"},
+                                 head_only=method == "HEAD")
+            if path.startswith("/api/"):
+                return self.handle_api(method, path)
+            if method in ("GET", "HEAD"):
+                return self.serve_static(path, head_only=method == "HEAD")
+            raise ApiError(405, "Method not allowed")
+        except ApiError as e:
+            self.send_json(e.status, {"error": e.message, **e.extra})
+        except Exception as e:  # noqa: BLE001 — log rồi trả 500, không để lộ traceback ra client
+            sys.stderr.write(f"LOI {method} {path}: {e!r}\n")
+            self.send_json(500, {"error": "Lỗi máy chủ"})
+
+    def handle_api(self, method: str, path: str) -> None:
+        for m, rx, handler in ROUTES:
+            match = rx.match(path)
+            if match and m == method:
+                body = self.read_json() if method != "GET" else {}
+                con = connect()
+                try:
+                    result = handler(con, body, *match.groups())
+                finally:
+                    con.close()
+                return self.send_json(200, result)
+        raise ApiError(404, "Không có API này")
+
+    def serve_static(self, path: str, head_only: bool) -> None:
+        rel = "index.html" if path in ("", "/") else path.lstrip("/")
+        target = (STATIC_DIR / rel).resolve()
+        ctype = CONTENT_TYPES.get(target.suffix.lower())
+        if not ctype or not target.is_relative_to(STATIC_DIR) or not target.is_file():
+            return self.send(404, b"Not found\n", "text/plain; charset=utf-8")
+        st = target.stat()
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        # no-cache = luôn hỏi lại server (rẻ nhờ ETag/304). Không có bước build băm tên file,
+        # nên đây là cách duy nhất để bản deploy mới tới tay iPhone ngay.
+        headers = {"Cache-Control": "no-cache", "ETag": etag}
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send(200, target.read_bytes(), ctype, headers, head_only=head_only)
+
+
+# ---------------------------------------------------------------- entrypoints
+
+def backup_to_stdout() -> None:
+    """Bản sao nhất quán của DB ra stdout, đã qua integrity_check. Dùng cho script backup định kỳ."""
+    src = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "calculator.db"
+        dst = sqlite3.connect(out)
+        src.backup(dst)
+        result = dst.execute("PRAGMA integrity_check").fetchone()[0]
+        dst.close()
+        src.close()
+        if result != "ok":
+            sys.exit(f"integrity_check: {result}")
+        sys.stdout.buffer.write(out.read_bytes())
+        sys.stdout.buffer.flush()
+
+
+def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "backup":
+        return backup_to_stdout()
+    if not (STATIC_DIR / "index.html").is_file():
+        sys.exit(f"Không thấy {STATIC_DIR / 'index.html'}")
+    init_db()
+    # Python chạy làm PID 1 trong container: kernel bỏ qua SIGTERM nếu không có handler,
+    # khiến `docker stop` phải chờ 10 giây rồi SIGKILL.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server.daemon_threads = True
+    print(f"calculator listening on {HOST}:{PORT}, db={DB_PATH}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

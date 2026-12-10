@@ -1,0 +1,31 @@
+# Công cụ tính toán
+
+Sổ ghi số dư cuối buổi chơi, tối ưu cho iPhone.
+
+- Nhập tên, số VIP và số dư cuối của từng người. Âm/dương = dư cuối − giá 1 VIP × số VIP.
+- Tổng dương, tổng âm và độ lệch cập nhật ngay khi gõ; chốt buổi khi khớp.
+- Lưu người chơi để chọn lại, lịch sử các buổi, tổng dương/âm theo tuần (thứ hai → chủ nhật).
+- Giá 1 VIP mặc định 200, chỉnh được; mỗi buổi giữ giá riêng.
+
+Không có đăng nhập: ai mở được trang là dùng được.
+
+## Chạy
+
+Chỉ cần Python 3.11+, không có dependency.
+
+```bash
+CALC_DB=./calculator.db PORT=8080 python server.py
+```
+
+Hoặc Docker (dữ liệu ở `/data`, container lắng nghe cổng 8080):
+
+```bash
+docker build -t calculator .
+docker run -d -p 8080:8080 -v "$PWD/data:/data" calculator
+```
+
+Backup nhất quán (an toàn khi app đang ghi), có kiểm `integrity_check`:
+
+```bash
+python server.py backup > calculator-backup.db
+```

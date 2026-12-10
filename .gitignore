@@ -1,0 +1,6 @@
+__pycache__/
+*.db
+*.db-wal
+*.db-shm
+# Compose của bản deploy (domain, network, routing) giữ ngoài repo này.
+docker-compose.yml
