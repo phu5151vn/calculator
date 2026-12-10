@@ -63,6 +63,7 @@ const S = {
   loadError: null,
   tab: localStorage.getItem('calc.tab') || 'session',
   viewId: null,        // buổi đang xem ở tab "Buổi"; null = buổi đang mở mới nhất
+  weekKey: null,       // tuần đang xem ở tab "Theo tuần" (ymd thứ hai); null = tuần này
   animate: true,       // chỉ chạy animation vào màn khi đổi tab/đổi buổi, không phải mỗi lần render lại
 };
 const TAB_KEYS = ['session', 'history', 'weeks', 'players'];
@@ -201,12 +202,25 @@ class ApiError extends Error {
   }
 }
 
+/* Phiên sửa: nhập PIN -> server cấp token -> các API sửa gửi kèm "Authorization: Bearer".
+ * Mọi kiểm tra quyền nằm ở server; ở đây chỉ giữ token (không giữ PIN) để biết khi nào cần hỏi PIN.
+ * sessionStorage: đóng hẳn app là phải nhập lại. */
+const TOKEN_KEY = 'calc.token';
+const auth = {
+  get: () => sessionStorage.getItem(TOKEN_KEY),
+  set: (v) => sessionStorage.setItem(TOKEN_KEY, v),
+  clear: () => sessionStorage.removeItem(TOKEN_KEY),
+};
+
 async function api(method, path, body) {
+  const headers = body !== undefined ? { 'Content-Type': 'application/json' } : {};
+  const token = auth.get();
+  if (token) headers.Authorization = `Bearer ${token}`;
   let res;
   try {
     res = await fetch('/api' + path, {
       method,
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
+      headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
       cache: 'no-store',
       // keepalive: request lưu vẫn đi tiếp khi người dùng vuốt thoát app ngay sau khi nhập.
@@ -217,8 +231,47 @@ async function api(method, path, body) {
   }
   let json = {};
   try { json = await res.json(); } catch { /* body rỗng */ }
-  if (!res.ok) throw new ApiError(json.error || `Lỗi máy chủ (${res.status})`, res.status, json);
+  if (!res.ok) {
+    if (res.status === 401 && json.code === 'auth') auth.clear(); // token hết hạn/bị thu hồi
+    throw new ApiError(json.error || `Lỗi máy chủ (${res.status})`, res.status, json);
+  }
   return json;
+}
+
+/** Chưa có token thì hỏi PIN và đổi lấy token. Trả về true khi đã có token. */
+async function ensureAuth(sub = 'Cần mã PIN để chỉnh sửa. Đóng hẳn app thì phải nhập lại.') {
+  if (auth.get()) return true;
+  const v = await promptSheet({ title: 'Nhập mã PIN', sub, label: 'Mã PIN', numeric: true, secret: true, ok: 'Mở khoá' });
+  const pin = v == null ? '' : digits(v);
+  if (!pin) return false;
+  try {
+    const r = await api('POST', '/auth/pin', { pin });
+    auth.set(r.token);
+    return true;
+  } catch (err) {
+    toast(err.message, 'err');
+    return false;
+  }
+}
+
+async function unlock() {
+  if (await ensureAuth('Nhập mã PIN để xem và chỉnh sửa người chơi.')) {
+    render();
+    toast('Đã mở khoá', 'ok');
+  }
+}
+
+async function lockAuth() {
+  try { await api('POST', '/auth/logout', {}); } catch { /* token đã hết hạn thì thôi */ }
+  auth.clear();
+  render();
+  toast('Đã khoá lại', 'ok');
+}
+
+/** Token lưu trong máy có thể đã hết hạn: hỏi server, sai thì khoá lại giao diện. */
+async function checkAuth() {
+  if (!auth.get()) return;
+  try { await api('GET', '/auth'); } catch (err) { if (err.status === 401) render(); }
 }
 
 const save = { timer: 0, dirty: new Set(), chain: Promise.resolve(), busy: 0, status: 'saved' };
@@ -285,7 +338,14 @@ function flushSave() {
 async function mutate(method, path, body, okMsg) {
   try {
     await flushSave();
-    const r = await api(method, path, body);
+    let r;
+    try {
+      r = await api(method, path, body);
+    } catch (err) {
+      // Phiên hết hạn giữa chừng: hỏi lại PIN rồi gửi lại đúng một lần.
+      if (err.status !== 401 || !(await ensureAuth('Phiên đã hết hạn, nhập lại mã PIN.'))) throw err;
+      r = await api(method, path, body);
+    }
     if (r.state) S.data = r.state;
     render();
     if (okMsg) toast(okMsg, 'ok');
@@ -515,18 +575,29 @@ function viewHistory() {
 
 function viewWeeks() {
   const head = '<header class="top"><h1 class="title">Theo tuần</h1><div class="meta">Thứ hai đến chủ nhật, chỉ tính buổi đã chốt</div></header>';
-  const weeks = groupWeeks(S.data.sessions);
-  if (!weeks.some((w) => w.sessions.some((s) => s.closed_at))) {
+  const thisWeek = ymd(weekStart(new Date()));
+  // Chọn được: tuần này và mọi tuần có buổi đã chốt, mới nhất trước.
+  const weeks = groupWeeks(S.data.sessions).filter((w) => w.key === thisWeek || w.sessions.some((x) => x.closed_at));
+  if (!weeks.some((w) => w.sessions.some((x) => x.closed_at))) {
     return screen(`${head}<div class="empty"><div class="empty-art">${I.tabWeek}</div><h2>Chưa có buổi nào được chốt</h2>
       <p>Chốt một buổi để thấy tổng dương và tổng âm của tuần đó.</p></div>`);
   }
-  const thisWeek = ymd(weekStart(new Date()));
-  return screen(head + weeks.map((w, idx) => {
-    const t = weekTotals(w.sessions);
-    const open = w.sessions.length - t.count;
-    const label = weekLabel(w);
-    if (!t.count && w.key !== thisWeek) return '';
-    return `<section class="wcard">
+  if (!weeks.some((w) => w.key === thisWeek)) weeks.unshift({ key: thisWeek, start: weekStart(new Date()), sessions: [] });
+  const w = weeks.find((x) => x.key === S.weekKey) || weeks[0];
+
+  const picker = weeks.length > 1
+    ? `<nav class="switcher week-picker">${weeks.map((x) => {
+        const l = weekLabel(x);
+        const name = l.title.startsWith('Tuần ') && x.key !== thisWeek ? l.title.slice(5) : l.title;
+        return `<button class="${x.key === w.key ? 'on' : ''}" data-action="pick-week" data-key="${x.key}">${esc(name)}</button>`;
+      }).join('')}</nav>`
+    : '';
+
+  const t = weekTotals(w.sessions);
+  const open = w.sessions.length - t.count;
+  const label = weekLabel(w);
+  const closed = w.sessions.filter((x) => x.closed_at);
+  return screen(`${head}${picker}<section class="wcard">
       <div class="wcard-head"><h3>${esc(label.title)}</h3><small>${esc(label.sub)}</small></div>
       <p class="sub">${t.count} buổi đã chốt${open ? `, ${open} buổi đang mở chưa tính` : ''}</p>
       <div class="wstats">
@@ -534,20 +605,25 @@ function viewWeeks() {
         <div class="wstat"><span>Tổng âm</span><b class="num neg">${signed(t.neg)}</b></div>
         <div class="wstat"><span>Độ lệch</span><b class="num ${t.diff ? 'neg' : ''}">${signed(t.diff)}</b></div>
       </div>
-      ${t.players.length ? `<details class="more" ${idx === 0 ? 'open' : ''}>
-        <summary>Theo người chơi${I.down}</summary>
-        <div class="rows">${t.players.map((p, i) => `<div class="row">
-          <span class="rank">${i + 1}</span>${avatar(p.name, 'sm')}
-          <div class="pname"><b>${esc(p.name)}</b><small>${p.count} buổi</small></div>
-          <span class="amount num ${tone(p.net)}">${signed(p.net)}</span></div>`).join('')}</div>
-      </details>` : ''}
-    </section>`;
-  }).join(''));
+    </section>
+    ${t.players.length ? `<h2 class="group-title">Theo người chơi <small>${t.players.length} người</small></h2>
+      <div class="rows">${t.players.map((p, i) => `<div class="row">
+        <span class="rank">${i + 1}</span>${avatar(p.name, 'sm')}
+        <div class="pname"><b>${esc(p.name)}</b><small>${p.count} buổi</small></div>
+        <span class="amount num ${tone(p.net)}">${signed(p.net)}</span></div>`).join('')}</div>` : ''}
+    ${closed.length ? `<h2 class="group-title">Các buổi đã chốt <small>${closed.length} buổi</small></h2>
+      <div class="rows">${closed.map(sessionRow).join('')}</div>` : ''}`);
 }
 
 /* ---------------------------------------------------------------- tab: Người chơi */
 
 function viewPlayers() {
+  if (!auth.get()) {
+    return screen(`<header class="top"><h1 class="title">Người chơi</h1></header>
+      <div class="empty"><div class="empty-art">${I.lock}</div><h2>Cần mã PIN</h2>
+      <p>Nhập mã PIN để xem và chỉnh sửa người chơi.</p>
+      <button class="btn brass" data-action="unlock">${I.lock}Nhập mã PIN</button></div>`);
+  }
   const stats = new Map();
   for (const s of S.data.sessions) {
     if (!s.closed_at) continue;
@@ -579,7 +655,8 @@ function viewPlayers() {
     ${shown.length ? `<div class="rows">${shown.map(item).join('')}</div>`
       : '<p class="note">Người chơi được lưu tự động khi bạn thêm họ vào một buổi.</p>'}
     ${hidden.length ? `<details class="more"><summary>Đã ẩn (${hidden.length})${I.down}</summary>
-      <div class="rows">${hidden.map(item).join('')}</div></details>` : ''}`);
+      <div class="rows">${hidden.map(item).join('')}</div></details>` : ''}
+    <button class="btn block lock-btn" data-action="lock">${I.lock}Khoá lại</button>`);
 }
 
 /* ================================================================ live update (không render lại khi đang gõ) */
@@ -677,10 +754,10 @@ function confirmSheet({ title, message = '', ok = 'Đồng ý', cancel = 'Huỷ'
   });
 }
 
-function promptSheet({ title, sub = '', label, value = '', numeric = false, ok = 'Lưu', placeholder = '' }) {
+function promptSheet({ title, sub = '', label, value = '', numeric = false, secret = false, ok = 'Lưu', placeholder = '' }) {
   return new Promise((resolve) => {
     let out = null;
-    const attrs = numeric ? 'inputmode="numeric" pattern="[0-9]*"' : 'autocapitalize="sentences"';
+    const attrs = (numeric ? 'inputmode="numeric" pattern="[0-9]*"' : 'autocapitalize="sentences"') + (secret ? ' type="password"' : '');
     const { el, close } = openSheet(
       `<h3>${esc(title)}</h3>${sub ? `<p class="sheet-sub">${sub}</p>` : ''}
        <form><label class="field"><span>${esc(label)}</span>
@@ -732,6 +809,7 @@ function chipRain() {
 /* ================================================================ actions */
 
 function go(tab, viewId = null) {
+  if (tab === 'players') checkAuth();
   S.tab = tab;
   S.viewId = viewId;
   S.animate = true;
@@ -973,6 +1051,7 @@ async function sessionMenu() {
   else if (v === 'share') share(s);
   else if (v === 'reopen') reopen(s);
   else if (v === 'delete') {
+    if (!(await ensureAuth())) return;
     const ok = await confirmSheet({
       title: `Xoá ${s.name}?`,
       message: closed ? 'Buổi đã chốt sẽ biến mất khỏi lịch sử và tổng tuần. Không hoàn tác được.' : 'Mọi số đã nhập của buổi này sẽ mất.',
@@ -983,11 +1062,13 @@ async function sessionMenu() {
 }
 
 async function renameSession(s) {
+  if (!(await ensureAuth())) return;
   const name = await promptSheet({ title: 'Đổi tên buổi', label: 'Tên buổi', value: s.name });
   if (name != null && name.trim() && name.trim() !== s.name) await mutate('PATCH', `/sessions/${s.id}`, { name: name.trim() });
 }
 
 async function editSessionUnit(s) {
+  if (!(await ensureAuth())) return;
   const v = await promptSheet({
     title: 'Giá 1 VIP của buổi này', sub: `Số âm/dương của mọi người trong “${esc(s.name)}” sẽ tính lại theo giá mới.`,
     label: 'Giá 1 VIP', value: String(s.unit), numeric: true,
@@ -999,6 +1080,7 @@ async function editSessionUnit(s) {
 }
 
 async function reopen(s) {
+  if (!(await ensureAuth())) return;
   const ok = await confirmSheet({
     title: `Mở lại ${s.name}?`,
     message: 'Buổi sẽ tạm không được tính vào tổng tuần cho tới khi chốt lại.',
@@ -1008,6 +1090,7 @@ async function reopen(s) {
 }
 
 async function editDefaultUnit() {
+  if (!(await ensureAuth())) return;
   const v = await promptSheet({
     title: 'Giá 1 VIP mặc định', sub: 'Áp dụng cho các buổi tạo sau này. Các buổi đã có giữ nguyên giá của mình.',
     label: 'Giá 1 VIP', value: String(S.data.settings.unit), numeric: true,
@@ -1020,7 +1103,7 @@ async function editDefaultUnit() {
 
 async function playerMenu(pid) {
   const p = playerById(pid);
-  if (!p) return;
+  if (!p || !(await ensureAuth())) return;
   const v = await actionSheet(p.name, [
     { label: 'Đổi tên', value: 'rename' },
     { label: p.hidden ? 'Hiện lại trong gợi ý' : 'Ẩn khỏi gợi ý', value: 'hide' },
@@ -1041,6 +1124,7 @@ const ACTIONS = {
   'retry-save': () => { if (save.status === 'error') flushSave().catch(() => {}); },
   back: () => go('history'),
   'view-session': (b) => go('session', +b.dataset.id),
+  'pick-week': (b) => { S.weekKey = b.dataset.key; render(); },
   'new-session': () => newSessionSheet(),
   'session-menu': () => sessionMenu(),
   'rename-session': () => { const s = currentSession(); if (s) renameSession(s); },
@@ -1054,6 +1138,8 @@ const ACTIONS = {
   'edit-unit': () => editDefaultUnit(),
   'edit-session-unit': () => { const s = currentSession(); if (s && !s.closed_at) editSessionUnit(s); },
   'player-menu': (b) => playerMenu(+b.dataset.id),
+  unlock: () => unlock(),
+  lock: () => lockAuth(),
 };
 
 document.addEventListener('click', (e) => {
@@ -1124,3 +1210,4 @@ window.addEventListener('beforeunload', (e) => {
 
 render();
 reload();
+checkAuth();

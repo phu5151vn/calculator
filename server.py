@@ -6,22 +6,32 @@ Ghi số dư cuối buổi của từng người chơi, tính âm/dương, chố
 Chỉ dùng thư viện chuẩn (http.server + sqlite3): image không cần pip install,
 không có dependency nào phải theo dõi bản vá.
 
-Không có đăng nhập: ai có link là dùng được (công cụ tính toán, chủ ý giữ đơn giản).
+Ai có link là ghi được số của buổi đang chơi. Các thao tác sửa (đổi tên, đổi giá VIP,
+mở lại, xoá buổi, sửa người chơi) cần token: POST /api/auth/pin với mã PIN đúng thì nhận
+token (hết hạn sau TOKEN_TTL), gửi lại qua header "Authorization: Bearer <token>".
+Server chỉ lưu bản băm PBKDF2 của PIN và bản băm SHA-256 của token.
 
 Chạy:
     CALC_DB=./data/calculator.db python server.py
 Backup nhất quán (dùng SQLite backup API, an toàn khi app đang ghi), xuất ra stdout:
     python server.py backup > calculator.db
+Đặt/đổi mã PIN (đọc từ stdin để PIN không nằm trong lịch sử shell hay danh sách tiến trình):
+    printf '%s' "$PIN" | python server.py set-pin
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import re
 import signal
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import unicodedata
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,6 +49,10 @@ MAX_VIP = 999
 MAX_MONEY = 10**12
 MAX_ENTRIES = 60
 NAME_MAX = 40
+PIN_ITER = 200_000
+PIN_MAX_FAIL = 5          # sai quá số lần này thì khoá IP đó
+PIN_LOCK_SECONDS = 300
+TOKEN_TTL = 12 * 3600     # giây
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -91,6 +105,11 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS entries_player ON entries(player_id);
+CREATE TABLE IF NOT EXISTS auth_tokens (
+    token_hash TEXT PRIMARY KEY,          -- sha256 của token; token gốc chỉ client giữ
+    created_at TEXT NOT NULL,
+    expires_at INTEGER NOT NULL           -- unix time
+);
 """
 
 
@@ -214,6 +233,92 @@ def get_session(con, sid: int):
 def require_open(row) -> None:
     if row["closed_at"]:
         raise ApiError(409, "Buổi đã chốt. Mở lại buổi trước khi sửa.", code="closed")
+
+
+# ---------------------------------------------------------------- mã PIN + token
+
+_pin_fail: dict[str, tuple[int, float]] = {}  # ip -> (số lần sai, khoá tới thời điểm)
+_pin_mutex = threading.Lock()
+
+
+def valid_pin_format(pin) -> bool:
+    return isinstance(pin, str) and pin.isascii() and pin.isdigit() and 4 <= len(pin) <= 12
+
+
+def hash_pin(pin: str, salt: bytes) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, PIN_ITER)
+
+
+def store_pin(con, pin: str) -> None:
+    if not valid_pin_format(pin):
+        raise ValueError("Mã PIN phải gồm 4–12 chữ số")
+    salt = os.urandom(16)
+    value = f"{salt.hex()}${hash_pin(pin, salt).hex()}"
+    with write_tx(con):
+        con.execute(
+            "INSERT INTO settings(key, value) VALUES('pin', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (value,),
+        )
+        con.execute("DELETE FROM auth_tokens")  # đổi PIN là thu hồi mọi phiên cũ
+
+
+def check_pin(con, pin, ip: str) -> None:
+    """Không đúng thì raise ApiError(403, code="pin"); sai liên tục thì khoá IP một lúc."""
+    now = time.monotonic()
+    with _pin_mutex:
+        fails, until = _pin_fail.get(ip, (0, 0.0))
+        if until > now:
+            raise ApiError(429, f"Nhập sai quá nhiều, thử lại sau {int(until - now) // 60 + 1} phút",
+                           code="pin_locked")
+    row = con.execute("SELECT value FROM settings WHERE key = 'pin'").fetchone()
+    if row is None:
+        raise ApiError(503, "Máy chủ chưa đặt mã PIN", code="pin")
+    if not pin:
+        raise ApiError(403, "Chưa nhập mã PIN", code="pin")
+    salt_hex, _, want_hex = row["value"].partition("$")
+    ok = valid_pin_format(pin) and hmac.compare_digest(hash_pin(pin, bytes.fromhex(salt_hex)).hex(), want_hex)
+    with _pin_mutex:
+        if ok:
+            _pin_fail.pop(ip, None)
+            return
+        fails, _ = _pin_fail.get(ip, (0, 0.0))
+        fails += 1
+        _pin_fail[ip] = (0, now + PIN_LOCK_SECONDS) if fails >= PIN_MAX_FAIL else (fails, 0.0)
+    raise ApiError(403, "Mã PIN không đúng", code="pin")
+
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def issue_token(con) -> dict:
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    with write_tx(con):
+        con.execute("DELETE FROM auth_tokens WHERE expires_at <= ?", (now,))
+        con.execute(
+            "INSERT INTO auth_tokens(token_hash, created_at, expires_at) VALUES(?, ?, ?)",
+            (token_hash(token), now_iso(), now + TOKEN_TTL),
+        )
+    return {"token": token, "expires_in": TOKEN_TTL}
+
+
+def bearer(header) -> str:
+    scheme, _, token = (header or "").partition(" ")
+    return token.strip() if scheme.lower() == "bearer" else ""
+
+
+def require_token(con, header) -> str:
+    """Token hợp lệ thì trả về bản băm của nó; không thì raise 401 code="auth"."""
+    token = bearer(header)
+    if not token or len(token) > 200:
+        raise ApiError(401, "Cần nhập mã PIN", code="auth")
+    h = token_hash(token)
+    row = con.execute("SELECT expires_at FROM auth_tokens WHERE token_hash = ?", (h,)).fetchone()
+    if row is None or row["expires_at"] <= time.time():
+        raise ApiError(401, "Phiên đã hết hạn, nhập lại mã PIN", code="auth")
+    return h
 
 
 # ---------------------------------------------------------------- API handlers
@@ -411,19 +516,39 @@ def h_session_reopen(con, body, sid):
     return {"state": load_state(con)}
 
 
+def h_auth_pin(con, body):
+    """PIN đã được handle_api kiểm tra (kèm giới hạn số lần sai); tới đây là đúng: cấp token."""
+    return issue_token(con)
+
+
+def h_auth_check(con, body):
+    return {"ok": True}
+
+
+def h_auth_logout(con, body):
+    return {"ok": True}  # handle_api đã xoá token
+
+
+# Guard của từng route, kiểm ở server (không tin gì từ giao diện):
+#   None   : ai cũng gọi được
+#   "pin"  : body.pin phải đúng mã PIN (giới hạn số lần sai theo IP)
+#   "token": header "Authorization: Bearer <token>" phải là token còn hạn
 ROUTES = [
-    ("GET",    r"/api/state",                      h_state),
-    ("PUT",    r"/api/settings",                   h_settings),
-    ("POST",   r"/api/players",                    h_player_create),
-    ("PATCH",  r"/api/players/(\d+)",              h_player_update),
-    ("POST",   r"/api/sessions",                   h_session_create),
-    ("PATCH",  r"/api/sessions/(\d+)",             h_session_update),
-    ("DELETE", r"/api/sessions/(\d+)",             h_session_delete),
-    ("PUT",    r"/api/sessions/(\d+)/entries",     h_entries),
-    ("POST",   r"/api/sessions/(\d+)/close",       h_session_close),
-    ("POST",   r"/api/sessions/(\d+)/reopen",      h_session_reopen),
+    ("GET",    r"/api/state",                      h_state,          None),
+    ("POST",   r"/api/auth/pin",                   h_auth_pin,       "pin"),
+    ("GET",    r"/api/auth",                       h_auth_check,     "token"),
+    ("POST",   r"/api/auth/logout",                h_auth_logout,    "token"),
+    ("PUT",    r"/api/settings",                   h_settings,       "token"),
+    ("POST",   r"/api/players",                    h_player_create,  None),
+    ("PATCH",  r"/api/players/(\d+)",              h_player_update,  "token"),
+    ("POST",   r"/api/sessions",                   h_session_create, None),
+    ("PATCH",  r"/api/sessions/(\d+)",             h_session_update, "token"),
+    ("DELETE", r"/api/sessions/(\d+)",             h_session_delete, "token"),
+    ("PUT",    r"/api/sessions/(\d+)/entries",     h_entries,        None),
+    ("POST",   r"/api/sessions/(\d+)/close",       h_session_close,  None),
+    ("POST",   r"/api/sessions/(\d+)/reopen",      h_session_reopen, "token"),
 ]
-ROUTES = [(m, re.compile(p + r"$"), h) for m, p, h in ROUTES]
+ROUTES = [(m, re.compile(p + r"$"), h, guard) for m, p, h, guard in ROUTES]
 
 
 # ---------------------------------------------------------------- HTTP
@@ -515,12 +640,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(500, {"error": "Lỗi máy chủ"})
 
     def handle_api(self, method: str, path: str) -> None:
-        for m, rx, handler in ROUTES:
+        for m, rx, handler, guard in ROUTES:
             match = rx.match(path)
             if match and m == method:
                 body = self.read_json() if method != "GET" else {}
                 con = connect()
                 try:
+                    if guard == "pin":
+                        check_pin(con, body.get("pin"), self.client_ip())
+                    elif guard == "token":
+                        h = require_token(con, self.headers.get("Authorization"))
+                        if handler is h_auth_logout:
+                            with write_tx(con):
+                                con.execute("DELETE FROM auth_tokens WHERE token_hash = ?", (h,))
                     result = handler(con, body, *match.groups())
                 finally:
                     con.close()
@@ -581,6 +713,17 @@ def backup_to_stdout() -> None:
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "backup":
         return backup_to_stdout()
+    if len(sys.argv) > 1 and sys.argv[1] == "set-pin":
+        init_db()
+        con = connect()
+        try:
+            store_pin(con, sys.stdin.read().strip())
+        except ValueError as e:
+            sys.exit(str(e))
+        finally:
+            con.close()
+        print("Đã đặt mã PIN", file=sys.stderr)
+        return
     if not (STATIC_DIR / "index.html").is_file():
         sys.exit(f"Không thấy {STATIC_DIR / 'index.html'}")
     init_db()

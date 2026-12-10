@@ -7,7 +7,17 @@ Sổ ghi số dư cuối buổi chơi, tối ưu cho iPhone.
 - Lưu người chơi để chọn lại, lịch sử các buổi, tổng dương/âm theo tuần (thứ hai → chủ nhật).
 - Giá 1 VIP mặc định 200, chỉnh được; mỗi buổi giữ giá riêng.
 
-Không có đăng nhập: ai mở được trang là dùng được.
+Không có đăng nhập: ai mở được trang là ghi được số của buổi đang chơi. Tab Người chơi và các
+thao tác sửa (đổi tên, đổi giá VIP, mở lại buổi đã chốt, xoá buổi, sửa người chơi) cần mã PIN:
+nhập PIN đúng thì server cấp token 12 giờ, các API sửa kiểm token ở server (`Authorization: Bearer`).
+Server chỉ lưu bản băm của PIN và của token; sai PIN 5 lần liên tiếp thì IP đó bị khoá 5 phút;
+đổi PIN thì mọi token cũ bị thu hồi.
+
+Đặt hoặc đổi mã PIN (đọc từ stdin, 4–12 chữ số):
+
+```bash
+printf '%s' "$PIN" | docker exec -i calculator python /app/server.py set-pin
+```
 
 ## Chạy
 

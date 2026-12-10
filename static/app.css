@@ -337,8 +337,9 @@ html.kb-open .screen { padding-bottom: 45vh; }
 
 /* ---------------------------------------------------------------- tuần */
 
-.wcard { padding: 4px 0 18px; border-bottom: 1px solid var(--line); margin-bottom: 18px; }
-.wcard:last-child { border-bottom: 0; }
+.wcard { padding: 4px 0 6px; }
+.week-picker { margin-bottom: 16px; }
+.lock-btn { margin-top: 24px; }
 .wcard-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin: 0 4px; }
 .wcard-head h3 { margin: 0; font-family: var(--round); font-size: 22px; font-weight: 700; }
 .wcard-head small { font-size: 14px; color: var(--ivory-dim); white-space: nowrap; }
