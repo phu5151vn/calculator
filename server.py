@@ -535,8 +535,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, b"Not found\n", "text/plain; charset=utf-8")
         st = target.stat()
         etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
-        # no-cache = luôn hỏi lại server (rẻ nhờ ETag/304). Không có bước build băm tên file,
-        # nên đây là cách duy nhất để bản deploy mới tới tay iPhone ngay.
+        body = None
+        if rel == "index.html":
+            # Cloudflare ghi đè Cache-Control của .js/.css thành max-age 4 giờ, nên iPhone giữ
+            # bản cũ dù đã deploy. index.html thì không bị ghi đè: gắn ?v=<phiên bản file> vào
+            # link app.js/app.css, deploy mới là URL mới, trình duyệt buộc phải tải lại.
+            vers = {}
+            for name in ("app.js", "app.css"):
+                a = (STATIC_DIR / name).stat()
+                vers[name] = f"{a.st_mtime_ns:x}{a.st_size:x}"
+            body = target.read_bytes()
+            for name, v in vers.items():
+                body = body.replace(f'"/{name}"'.encode(), f'"/{name}?v={v}"'.encode())
+            etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}-{vers['app.js']}-{vers['app.css']}"'
+        # no-cache = luôn hỏi lại server (rẻ nhờ ETag/304).
         headers = {"Cache-Control": "no-cache", "ETag": etag}
         if self.headers.get("If-None-Match") == etag:
             self.send_response(304)
@@ -545,7 +557,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        self.send(200, target.read_bytes(), ctype, headers, head_only=head_only)
+        self.send(200, body if body is not None else target.read_bytes(), ctype, headers, head_only=head_only)
 
 
 # ---------------------------------------------------------------- entrypoints
