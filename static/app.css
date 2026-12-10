@@ -339,6 +339,16 @@ html.kb-open .screen { padding-bottom: 45vh; }
 
 .wcard { padding: 4px 0 6px; }
 .week-picker { margin-bottom: 16px; }
+.pick-date {
+  position: relative; flex: none; display: inline-flex; align-items: center; gap: 6px;
+  height: 34px; padding: 0 14px; border-radius: 17px;
+  background: var(--felt-raise); color: var(--brass);
+  font-size: 14.5px; font-weight: 600; white-space: nowrap; cursor: pointer;
+}
+.pick-date svg { width: 16px; height: 16px; }
+.pick-date.on { background: var(--ivory); color: var(--felt-deep); }
+/* ô ngày trong suốt phủ lên nút: chạm vào là mở lịch của máy */
+.pick-date input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; border: 0; padding: 0; margin: 0; cursor: pointer; -webkit-appearance: none; appearance: none; }
 .lock-btn { margin-top: 24px; }
 .lock-note { display: flex; gap: 10px; align-items: flex-start; margin: 14px 2px 0; padding: 12px 14px; border-radius: 16px;
   background: var(--felt-raise); color: var(--ivory-dim); font-size: 14.5px; line-height: 1.45; }

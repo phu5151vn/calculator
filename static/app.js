@@ -152,6 +152,13 @@ function groupWeeks(sessions) {
   return [...map.values()].sort((a, b) => b.start - a.start);
 }
 
+/** Chỉ xem lại được tối đa 2 tháng: thứ hai của tuần chứa ngày cách đây 2 tháng. */
+function minWeekStart() {
+  const d = new Date();
+  d.setMonth(d.getMonth() - 2);
+  return weekStart(d);
+}
+
 function weekLabel(w) {
   const end = new Date(w.start);
   end.setDate(end.getDate() + 6);
@@ -596,23 +603,27 @@ function viewHistory() {
 
 function viewWeeks() {
   const head = '<header class="top"><h1 class="title">Theo tuần</h1><div class="meta">Thứ hai đến chủ nhật, chỉ tính buổi đã chốt</div></header>';
-  const thisWeek = ymd(weekStart(new Date()));
-  // Chọn được: tuần này và mọi tuần có buổi đã chốt, mới nhất trước.
-  const weeks = groupWeeks(S.data.sessions).filter((w) => w.key === thisWeek || w.sessions.some((x) => x.closed_at));
-  if (!weeks.some((w) => w.sessions.some((x) => x.closed_at))) {
+  if (!S.data.sessions.some((x) => x.closed_at)) {
     return screen(`${head}<div class="empty"><div class="empty-art">${I.tabWeek}</div><h2>Chưa có buổi nào được chốt</h2>
       <p>Chốt một buổi để thấy tổng dương và tổng âm của tuần đó.</p></div>`);
   }
-  if (!weeks.some((w) => w.key === thisWeek)) weeks.unshift({ key: thisWeek, start: weekStart(new Date()), sessions: [] });
-  const w = weeks.find((x) => x.key === S.weekKey) || weeks[0];
+  const thisWeek = weekStart(new Date());
+  const ago = (n) => { const d = new Date(thisWeek); d.setDate(d.getDate() - 7 * n); return ymd(d); };
+  const min = minWeekStart();
+  // Tuần đang xem: mặc định tuần này, không cũ hơn giới hạn 2 tháng.
+  const key = S.weekKey && S.weekKey >= ymd(min) && S.weekKey <= ymd(thisWeek) ? S.weekKey : ymd(thisWeek);
+  S.weekKey = key;
+  const start = new Date(`${key}T00:00:00`);
+  const w = { key, start, sessions: S.data.sessions.filter((x) => ymd(weekStart(new Date(x.created_at))) === key) };
 
-  const picker = weeks.length > 1
-    ? `<nav class="switcher week-picker">${weeks.map((x) => {
-        const l = weekLabel(x);
-        const name = l.title.startsWith('Tuần ') && x.key !== thisWeek ? l.title.slice(5) : l.title;
-        return `<button class="${x.key === w.key ? 'on' : ''}" data-action="pick-week" data-key="${x.key}">${esc(name)}</button>`;
-      }).join('')}</nav>`
-    : '';
+  const quick = [[ago(0), 'Tuần này'], [ago(1), 'Tuần trước'], [ago(2), '2 tuần trước']];
+  const isQuick = quick.some(([k]) => k === key);
+  const end = new Date(start); end.setDate(end.getDate() + 6);
+  const picker = `<nav class="switcher week-picker">${quick.map(([k, name]) =>
+      `<button class="${k === key ? 'on' : ''}" data-action="pick-week" data-key="${k}">${name}</button>`).join('')}
+    <label class="pick-date ${isQuick ? '' : 'on'}">${I.tabWeek}<span>${isQuick ? 'Chọn tuần' : `${dm(start)} – ${dm(end)}`}</span>
+      <input type="date" data-week-date min="${ymd(min)}" max="${ymd(new Date())}" value="${key}" aria-label="Chọn một ngày trong tuần cần xem"></label>
+  </nav>`;
 
   const t = weekTotals(w.sessions);
   const open = w.sessions.length - t.count;
@@ -1188,6 +1199,19 @@ document.addEventListener('input', (e) => {
   entry.balance = d === '' ? null : Number(d);
   refreshLive(s);
   queueSave(s.id);
+});
+
+// Chọn tuần bằng lịch: chọn một ngày bất kỳ thì xem tuần chứa ngày đó.
+document.addEventListener('change', (e) => {
+  if (!e.target.matches('[data-week-date]') || !e.target.value) return;
+  const k = ymd(weekStart(new Date(`${e.target.value}T00:00:00`)));
+  if (k < ymd(minWeekStart())) toast('Chỉ xem lại được tối đa 2 tháng', 'err');
+  else if (k > ymd(weekStart(new Date()))) toast('Chưa tới tuần này', 'err');
+  else { S.weekKey = k; render(); }
+});
+// Máy tính: bấm vào ô thì mở lịch luôn (iPhone tự mở).
+document.addEventListener('click', (e) => {
+  if (e.target.matches('[data-week-date]')) try { e.target.showPicker?.(); } catch {}
 });
 
 // Khi đang sửa thì hiện số thô (1030), rời ô thì hiện có dấu chấm (1.030).
