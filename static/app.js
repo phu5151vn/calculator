@@ -830,16 +830,20 @@ function addPlayersSheet(sid) {
     const raw = q.value.trim().replace(/\s+/g, ' ');
     const term = fold(raw);
     const exact = S.data.players.some((p) => casefold(p.name) === casefold(raw));
-    const cands = S.data.players
-      .filter((p) => !inSession.has(p.id) && (term ? fold(p.name).includes(term) : !p.hidden || selected.has(p.id)))
-      .sort((a, b) => (counts.get(b.id) || 0) - (counts.get(a.id) || 0) || a.name.localeCompare(b.name, 'vi'));
+    // Luôn hiện đủ người chơi cũ: ai chưa vào buổi thì chọn được (hay chơi nhất lên trước),
+    // ai đã có trong buổi thì hiện mờ kèm dấu ✓ ở cuối, để danh sách không bao giờ "biến mất".
+    const match = (p) => (term ? fold(p.name).includes(term) : !p.hidden || selected.has(p.id));
+    const byFreq = (a, b) => (counts.get(b.id) || 0) - (counts.get(a.id) || 0) || a.name.localeCompare(b.name, 'vi');
+    const cands = S.data.players.filter((p) => !inSession.has(p.id) && match(p)).sort(byFreq);
+    const already = S.data.players.filter((p) => inSession.has(p.id) && match(p)).sort(byFreq);
     let html = cands.map((p) =>
       `<button class="chip-btn ${selected.has(p.id) ? 'on' : ''}" data-pid="${p.id}">${avatar(p.name)}${esc(p.name)}</button>`).join('');
     if (raw && !exact) html = `<button class="chip-btn new" data-new>${I.plus}Tạo “${esc(raw)}”</button>` + html;
-    const emptyMsg = raw ? 'Người này đã có trong buổi.'
-      : S.data.players.length ? 'Mọi người đã lưu đều đang trong buổi. Gõ tên để thêm người mới.'
-      : 'Chưa có ai được lưu. Gõ tên để tạo người chơi đầu tiên.';
-    chips.innerHTML = html || `<div class="chips-empty">${emptyMsg}</div>`;
+    if (already.length) {
+      html += `<div class="chips-sep">Đã có trong buổi (${already.length})</div>` + already.map((p) =>
+        `<button class="chip-btn in" disabled aria-label="${esc(p.name)}, đã có trong buổi">${avatar(p.name)}${esc(p.name)}${I.check}</button>`).join('');
+    }
+    chips.innerHTML = html || `<div class="chips-empty">${raw ? 'Không tìm thấy.' : 'Chưa có ai được lưu. Gõ tên để tạo người chơi đầu tiên.'}</div>`;
     addBtn.disabled = !selected.size;
     addBtn.textContent = selected.size ? `Thêm ${selected.size} người` : 'Chọn người chơi';
     return { raw, exact, cands };

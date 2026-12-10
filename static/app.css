@@ -426,6 +426,10 @@ html.kb-open .sheet-body { padding-bottom: 14px; }
 .chip-btn.new { padding-left: 12px; color: var(--brass); background: transparent; border: 1.5px dashed rgba(217, 168, 78, 0.5); }
 .chip-btn.new svg { width: 18px; height: 18px; }
 .chips-empty { padding: 6px 4px; color: var(--ivory-faint); font-size: 14.5px; }
+.chips-sep { flex-basis: 100%; margin: 8px 4px 0; font-size: 13.5px; color: var(--ivory-dim); }
+.chips-sep:first-child { margin-top: 0; }
+.chip-btn.in { opacity: 0.5; cursor: default; padding-right: 12px; }
+.chip-btn.in svg { width: 16px; height: 16px; color: var(--pos); }
 
 .actions { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 .action { height: 56px; border-radius: 16px; background: var(--felt-raise); font-size: 17px; font-weight: 600; }
