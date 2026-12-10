@@ -343,7 +343,6 @@ def h_entries(con, body, sid):
 
 def h_session_close(con, body, sid):
     sid = int(sid)
-    force = body.get("force") is True
     with write_tx(con):
         row = get_session(con, sid)
         require_open(row)
@@ -354,8 +353,8 @@ def h_session_close(con, body, sid):
         if missing:
             raise ApiError(409, f"Còn {missing} người chưa nhập số dư cuối buổi", code="missing")
         diff = sum(e["balance"] - row["unit"] * e["vip"] for e in entries)
-        if diff and not force:
-            raise ApiError(409, "Tổng dương và tổng âm chưa khớp", code="mismatch", diff=diff)
+        if diff:
+            raise ApiError(409, "Độ lệch phải bằng 0 mới chốt được buổi", code="mismatch", diff=diff)
         con.execute("UPDATE sessions SET closed_at = ? WHERE id = ?", (now_iso(), sid))
     return {"state": load_state(con)}
 

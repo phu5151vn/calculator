@@ -55,7 +55,6 @@ function chipColor(name) {
 }
 const avatar = (name, cls = '') =>
   `<div class="avatar ${cls}" style="--c:${chipColor(name)}">${esc([...name.trim()][0] || '?')}</div>`;
-const ARROW = svg('<path d="M5 12h14M13 6l6 6-6 6"/>');
 
 /* ================================================================ state */
 
@@ -106,24 +105,6 @@ function calc(s) {
   });
   const n = rows.length;
   return { rows, pos, neg, diff: pos + neg, vip, cost: vip * s.unit, returned, entered, n, complete: n > 0 && entered === n };
-}
-
-/** Gợi ý chuyển tiền: người âm nhiều nhất trả người dương nhiều nhất, lặp lại. */
-function settle(rows) {
-  const cred = rows.filter((r) => r.net > 0).map((r) => ({ name: r.name, amt: r.net }));
-  const debt = rows.filter((r) => r.net < 0).map((r) => ({ name: r.name, amt: -r.net }));
-  const out = [];
-  while (cred.length && debt.length) {
-    cred.sort((a, b) => b.amt - a.amt);
-    debt.sort((a, b) => b.amt - a.amt);
-    const c = cred[0], d = debt[0], x = Math.min(c.amt, d.amt);
-    out.push({ from: d.name, to: c.name, amt: x });
-    c.amt -= x;
-    d.amt -= x;
-    if (!c.amt) cred.shift();
-    if (!d.amt) debt.shift();
-  }
-  return out;
 }
 
 /** "Trưa DD/MM" nếu tạo trong 11:00–13:59, "Chiều DD/MM" nếu từ 18:00, còn lại "Buổi DD/MM". */
@@ -394,7 +375,7 @@ function footHtml(c) {
 function closeHint(c) {
   if (!c.n) return 'Chưa có người chơi';
   if (!c.complete) return `Nhập đủ ${c.n} người để chốt`;
-  if (c.diff !== 0) return 'Chốt được, nhưng tổng đang lệch';
+  if (c.diff !== 0) return 'Độ lệch phải bằng 0 mới chốt được';
   return 'Đã khớp, sẵn sàng chốt';
 }
 
@@ -453,17 +434,12 @@ function viewSession() {
 
   if (closed) {
     const rows = [...c.rows].sort((a, b) => b.net - a.net);
-    const transfers = settle(c.rows);
     return screen(`${head}${heroHtml(c)}
       <h2 class="group-title">Kết quả <small>${c.n} người</small></h2>
       <div class="rows">${rows.map((r, i) => `<div class="row">
         <span class="rank">${i + 1}</span>${avatar(r.name, 'sm')}
         <div class="pname"><b>${esc(r.name)}</b><small class="num">${r.vip} VIP, dư cuối ${fmt(r.balance)}</small></div>
         <span class="amount num ${tone(r.net)}">${signed(r.net)}</span></div>`).join('')}</div>
-      ${transfers.length ? `<h2 class="group-title">Ai trả ai <small>${transfers.length} lần chuyển</small></h2>
-        <div class="rows">${transfers.map((t) => `<div class="transfer">
-          <div class="who"><span>${esc(t.from)}</span>${ARROW}<span>${esc(t.to)}</span></div>
-          <span class="amount num">${fmt(t.amt)}</span></div>`).join('')}</div>` : ''}
       <div class="btn-row">
         <button class="btn" data-action="share">${I.share}Chia sẻ</button>
         <button class="btn" data-action="reopen">Mở lại để sửa</button>
@@ -475,7 +451,7 @@ function viewSession() {
     ${c.n ? `<div class="ledger">${c.rows.map((r) => playerCard(r, s)).join('')}</div>` : ''}
     <button class="add-btn" data-action="add-players">${I.userPlus}Thêm người chơi</button>
     <div class="dock"><div class="dock-inner">
-      <button class="btn brass block ${c.complete ? '' : 'waiting'}" id="close-btn" data-action="close-session" ${c.n ? '' : 'disabled'}>${I.lock}Chốt buổi</button>
+      <button class="btn brass block ${c.complete && c.diff === 0 ? '' : 'waiting'}" id="close-btn" data-action="close-session" ${c.n ? '' : 'disabled'}>${I.lock}Chốt buổi</button>
       <div class="hint" id="close-hint">${closeHint(c)}</div>
     </div></div>`, 'has-dock');
 }
@@ -622,7 +598,7 @@ function refreshLive(s) {
   set('#h-verdict', verdictHtml(c), `verdict ${state}`);
   set('#h-foot', footHtml(c));
   set('#close-hint', closeHint(c));
-  $('#close-btn')?.classList.toggle('waiting', !c.complete);
+  $('#close-btn')?.classList.toggle('waiting', !c.complete || c.diff !== 0);
   // Cập nhật bề rộng thay vì thay innerHTML để thanh cân trượt mượt (transition).
   const beam = $('#h-beam');
   if (beam) {
@@ -904,34 +880,26 @@ async function closeSession() {
     $(`.pcard[data-pid="${first.player_id}"] [data-balance]`)?.focus();
     return;
   }
-  let force = false;
   if (c.diff !== 0) {
-    const ok = await confirmSheet({
-      title: 'Tổng chưa khớp',
-      message: `Tổng dương <b class="num pos">${signed(c.pos)}</b>, tổng âm <b class="num neg">${signed(c.neg)}</b>, lệch <b class="num">${signed(c.diff)}</b>.
-        Thường là nhập nhầm một số dư hoặc số VIP. Kiểm tra lại trước khi chốt.`,
-      ok: 'Vẫn chốt', cancel: 'Kiểm tra lại', danger: true,
-    });
-    if (!ok) return;
-    force = true;
-  } else {
-    const ok = await confirmSheet({
-      title: `Chốt ${s.name}?`,
-      message: `<div class="summary-box num">
-        <div><span>Người chơi</span><b>${c.n}</b></div>
-        <div><span>Tổng dương</span><b class="pos">${signed(c.pos)}</b></div>
-        <div><span>Tổng âm</span><b class="neg">${signed(c.neg)}</b></div>
-        <div><span>Độ lệch</span><b>0 ✓</b></div></div>`,
-      ok: 'Chốt buổi',
-    });
-    if (!ok) return;
+    toast(`Lệch ${signed(c.diff)}, độ lệch phải bằng 0 mới chốt được`, 'err');
+    return;
   }
+  const ok = await confirmSheet({
+    title: `Chốt ${s.name}?`,
+    message: `<div class="summary-box num">
+      <div><span>Người chơi</span><b>${c.n}</b></div>
+      <div><span>Tổng dương</span><b class="pos">${signed(c.pos)}</b></div>
+      <div><span>Tổng âm</span><b class="neg">${signed(c.neg)}</b></div>
+      <div><span>Độ lệch</span><b>0 ✓</b></div></div>`,
+    ok: 'Chốt buổi',
+  });
+  if (!ok) return;
   try {
     await flushSave();
-    const r = await api('POST', `/sessions/${s.id}/close`, { force });
+    const r = await api('POST', `/sessions/${s.id}/close`, {});
     S.data = r.state;
     go('session', s.id);
-    if (!force) chipRain();
+    chipRain();
     toast('Đã chốt buổi', 'ok');
   } catch (err) {
     toast(err.message, 'err');
@@ -946,8 +914,6 @@ function shareText(s) {
   }
   lines.push('', `Tổng dương: ${signed(c.pos)}`, `Tổng âm: ${signed(c.neg).replace(MINUS, '-')}`,
     `Độ lệch: ${signed(c.diff).replace(MINUS, '-')}`);
-  const t = settle(c.rows);
-  if (t.length) lines.push('', 'Ai trả ai:', ...t.map((x) => `${x.from} → ${x.to}: ${fmt(x.amt)}`));
   return lines.join('\n');
 }
 
