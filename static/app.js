@@ -243,7 +243,7 @@ const auth = {
   clear: () => sessionStorage.removeItem(TOKEN_KEY),
 };
 
-async function api(method, path, body) {
+async function api(method, path, body, { keepalive = method !== 'GET' } = {}) {
   const headers = body !== undefined ? { 'Content-Type': 'application/json' } : {};
   const token = auth.get();
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -255,7 +255,8 @@ async function api(method, path, body) {
       body: body !== undefined ? JSON.stringify(body) : undefined,
       cache: 'no-store',
       // keepalive: request lưu vẫn đi tiếp khi người dùng vuốt thoát app ngay sau khi nhập.
-      keepalive: method !== 'GET',
+      // Trình duyệt chặn request keepalive có body > 64 KB, nên gửi ảnh thì phải tắt.
+      keepalive,
     });
   } catch {
     throw new ApiError('Mất kết nối tới máy chủ', 0);
@@ -1241,7 +1242,7 @@ async function scanChips(pid) {
   try {
     const url = await shrinkPhoto(file);
     el.querySelector('img').src = url;
-    data = await api('POST', '/chips/scan', { image: url.split(',')[1], mime: 'image/jpeg' });
+    data = await api('POST', '/chips/scan', { image: url.split(',')[1], mime: 'image/jpeg' }, { keepalive: false });
   } catch (err) {
     el.querySelector('.scan-wait').textContent = err.message || 'Không đọc được ảnh';
     el.querySelector('.scan-wait').classList.add('err');
