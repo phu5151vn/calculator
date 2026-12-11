@@ -709,6 +709,11 @@ function viewPlayers() {
         <div class="pname"><b>Giá 1 VIP mặc định</b><small>Dùng cho các buổi tạo mới</small></div>
         <span class="val">${fmt(S.data.settings.unit)}</span><span class="chev">${I.chev}</span></button>
     </div>
+    <div class="rows" style="margin-top:12px">
+      <button class="row" data-action="upload-samples">
+        <div class="pname"><b>Gửi ảnh chip mẫu</b><small>Chọn nhiều ảnh, lưu trên server để làm model đếm chip</small></div>
+        <span class="chev">${I.camera}</span></button>
+    </div>
     <p class="note">Mỗi buổi giữ giá VIP của riêng nó, nên đổi giá mặc định không làm sai các buổi cũ. Muốn đổi giá của buổi đang chơi, chạm vào “1 VIP = …” dưới tên buổi.</p>
     <h2 class="group-title">Đã lưu <small>${shown.length} người</small></h2>
     ${shown.length ? `<div class="rows">${shown.map(item).join('')}</div>`
@@ -1184,7 +1189,7 @@ async function playerMenu(pid) {
 // Không đặt thuộc tính capture: thiếu nó thì điện thoại hỏi "Chụp ảnh" hay "Thư viện ảnh",
 // có nó thì iOS chỉ mở thẳng camera.
 let photoInput = null;
-function pickPhoto() {
+function pickPhoto({ multiple = false } = {}) {
   if (!photoInput) {
     photoInput = document.createElement('input');
     photoInput.type = 'file';
@@ -1194,19 +1199,20 @@ function pickPhoto() {
   }
   const input = photoInput;
   input.value = '';
+  input.multiple = multiple;
   return new Promise((resolve) => {
-    const done = (file) => {
+    const done = (files) => {
       input.onchange = input.oncancel = null;
-      resolve(file);
+      resolve(multiple ? files : files[0] || null);
     };
-    input.onchange = () => done(input.files?.[0] || null);
-    input.oncancel = () => done(null);
+    input.onchange = () => done([...(input.files || [])]);
+    input.oncancel = () => done([]);
     input.click();
   });
 }
 
 /** Thu nhỏ ảnh (cạnh dài ≤ max px) thành JPEG base64: ảnh iPhone 3-5 MB còn ~300 KB. */
-async function shrinkPhoto(file, max = 1600) {
+async function shrinkPhoto(file, max = 1600, quality = 0.85) {
   const src = await new Promise((resolve, reject) => {
     const fr = new FileReader();
     fr.onload = () => resolve(fr.result);
@@ -1221,7 +1227,31 @@ async function shrinkPhoto(file, max = 1600) {
   canvas.width = Math.round(img.naturalWidth * k);
   canvas.height = Math.round(img.naturalHeight * k);
   canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-  return canvas.toDataURL('image/jpeg', 0.85);
+  return canvas.toDataURL('image/jpeg', quality);
+}
+
+/** Gửi ảnh chip mẫu lên server (lưu ở thư mục dữ liệu) để xem/huấn luyện model đếm chip. */
+async function uploadSamples() {
+  const files = await pickPhoto({ multiple: true }); // click() đồng bộ trong cú chạm
+  if (!files.length) return;
+  let ok = 0;
+  let failed = 0;
+  const t = document.createElement('div');
+  t.className = 'toast';
+  $('#toasts').appendChild(t);
+  for (const [i, f] of files.entries()) {
+    t.textContent = `Đang gửi ảnh ${i + 1}/${files.length}…`;
+    try {
+      const url = await shrinkPhoto(f, 2048, 0.9);
+      await api('POST', '/samples', { image: url.split(',')[1] }, { keepalive: false });
+      ok++;
+    } catch (err) {
+      failed++;
+      if (err.status === 401) { t.remove(); toast('Phiên PIN hết hạn, nhập lại rồi gửi', 'err'); render(); return; }
+    }
+  }
+  t.remove();
+  toast(failed ? `Đã gửi ${ok} ảnh, lỗi ${failed} ảnh` : `Đã gửi ${ok} ảnh mẫu`, failed ? 'err' : 'ok');
 }
 
 const chipTotal = (counts) => S.data.settings.chips.reduce((t, c) => t + c.value * (counts[c.value] || 0), 0);
@@ -1339,6 +1369,7 @@ const ACTIONS = {
   share: () => { const s = currentSession(); if (s) share(s); },
   reopen: () => { const s = currentSession(); if (s) reopen(s); },
   'edit-unit': () => editDefaultUnit(),
+  'upload-samples': () => uploadSamples(),
   'edit-session-unit': () => { const s = currentSession(); if (s && !s.closed_at) editSessionUnit(s); },
   'player-menu': (b) => playerMenu(+b.dataset.id),
   unlock: () => unlock(),

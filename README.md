@@ -31,6 +31,10 @@ không có thì nút chụp ảnh không hiện. `GEMINI_MODEL` đổi model: da
 thử model kế (mặc định `gemini-flash-latest,gemini-flash-lite-latest,gemini-3.6-flash`).
 Mỗi IP tối đa 10 lần đếm/phút. Ảnh chỉ đi qua server tới Google, không lưu lại.
 
+Ảnh chip mẫu (để xem hoặc huấn luyện model đếm chip riêng): tab Người chơi → "Gửi ảnh chip mẫu",
+chọn nhiều ảnh cùng lúc. Cần mã PIN; ảnh lưu ở `samples/` cạnh file DB (`/data/samples`, trên host là
+`/opt/calculator/data/samples`).
+
 ## Chạy
 
 Chỉ cần Python 3.11+, không có dependency.

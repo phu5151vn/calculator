@@ -716,6 +716,26 @@ def h_chip_scan(con, body):
     return {"counts": counts, "total": sum(v * counts[str(v)] for v in values), "note": note[:300]}
 
 
+SAMPLES_DIR = Path(os.environ.get("CALC_SAMPLES", Path(DB_PATH).parent / "samples"))
+MAX_SAMPLES = 2000
+
+
+def h_sample_upload(con, body):
+    """Lưu ảnh chip mẫu (JPEG) vào SAMPLES_DIR để xem lại / huấn luyện model đếm chip."""
+    try:
+        data = base64.b64decode(body.get("image") or "", validate=True)
+    except (ValueError, TypeError):
+        raise ApiError(400, "Ảnh không hợp lệ")
+    if not data.startswith(b"\xff\xd8"):
+        raise ApiError(400, "Chỉ nhận ảnh JPEG")
+    SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+    if sum(1 for _ in SAMPLES_DIR.glob("*.jpg")) >= MAX_SAMPLES:
+        raise ApiError(507, "Thư mục ảnh mẫu đã đầy")
+    name = f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}.jpg"
+    (SAMPLES_DIR / name).write_bytes(data)
+    return {"ok": True, "name": name}
+
+
 # Guard của từng route, kiểm ở server (không tin gì từ giao diện):
 #   None   : ai cũng gọi được
 #   "pin"  : body.pin phải đúng mã PIN (giới hạn số lần sai theo IP)
@@ -738,6 +758,7 @@ ROUTES = [
     ("POST",   r"/api/sessions/(\d+)/close",       h_session_close,  "token_if_reopened"),
     ("POST",   r"/api/sessions/(\d+)/reopen",      h_session_reopen, "token"),
     ("POST",   r"/api/chips/scan",                 h_chip_scan,      "scan"),
+    ("POST",   r"/api/samples",                    h_sample_upload,  "token"),
 ]
 ROUTES = [(m, re.compile(p + r"$"), h, guard) for m, p, h, guard in ROUTES]
 
@@ -839,7 +860,8 @@ class Handler(BaseHTTPRequestHandler):
                     scan_rate_limit(self.client_ip())
                     # Gọi Gemini mất vài giây: không giữ kết nối DB trong lúc chờ.
                     return self.send_json(200, h_chip_scan(None, body))
-                body = self.read_json() if method != "GET" else {}
+                big = guard == "token" and handler is h_sample_upload
+                body = self.read_json(MAX_PHOTO_BODY if big else MAX_BODY) if method != "GET" else {}
                 con = connect()
                 try:
                     if guard == "pin":
