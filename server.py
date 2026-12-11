@@ -70,17 +70,22 @@ GEMINI_TIMEOUT = 40       # giây, mỗi model
 GEMINI_RETRY_CODES = {404, 429, 500, 503, 504}  # 404: model đã bị Google bỏ
 MAX_PHOTO_BODY = 4 * 1024 * 1024
 SCAN_PER_MINUTE = 10      # mỗi IP, để người lạ có link không đốt hết hạn mức miễn phí
-# Bộ chip đang dùng: mệnh giá và màu (màu chính của chip, dùng để AI phân biệt).
+# Bộ chip đang dùng: Tournament Poker (1996V), clay lõi thép, mặt chip in số mệnh giá.
+# "color" hiện trong app, "hex" là màu chấm tròn, "look" là mô tả tiếng Anh gửi cho AI.
 CHIPS = [
-    {"value": 1,   "color": "trắng",          "hex": "#f2f2ee"},
-    {"value": 5,   "color": "đỏ",             "hex": "#c8323a"},
-    {"value": 10,  "color": "xanh nước biển", "hex": "#2f5da8"},
-    {"value": 20,  "color": "xanh lá cây",    "hex": "#2f8a3e"},
-    {"value": 50,  "color": "cam",            "hex": "#e0731f"},
-    {"value": 100, "color": "đen",            "hex": "#1d1d1f"},
+    {"value": 1,   "color": "trắng",           "hex": "#f2f2ee",
+     "look": "white body, light-blue edge stripes"},
+    {"value": 5,   "color": "hồng",            "hex": "#e0338f",
+     "look": "hot pink / magenta body, white edge stripes"},
+    {"value": 10,  "color": "xanh dương nhạt", "hex": "#3b9be0",
+     "look": "light blue / sky blue body, white edge stripes"},
+    {"value": 20,  "color": "xanh lá",         "hex": "#2f9a3e",
+     "look": "green body, white edge stripes"},
+    {"value": 50,  "color": "cam",             "hex": "#ee7d1f",
+     "look": "orange body, white edge stripes"},
+    {"value": 100, "color": "đen",             "hex": "#1d1d1f",
+     "look": "black body, red edge stripes"},
 ]
-COLOR_EN = {"trắng": "white", "đỏ": "red", "xanh nước biển": "blue", "xanh lá cây": "green",
-            "cam": "orange", "đen": "black"}
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -614,11 +619,11 @@ def scan_rate_limit(ip: str) -> None:
 
 
 def chip_prompt() -> str:
-    lines = "\n".join(f"- {c['value']}: {COLOR_EN.get(c['color'], c['color'])} chip"
-                      for c in CHIPS)
+    lines = "\n".join(f"- {c['value']}: {c['look']}" for c in CHIPS)
     return (
         "You are counting casino poker chips in a photo, to cash out a player.\n"
-        "Denominations are identified by the chip's main colour:\n"
+        "Clay chips with the value printed on the face (\"POKER\" and a number). "
+        "Denominations by colour:\n"
         f"{lines}\n"
         "Chips may be in one or more stacks seen from the side, spread flat, or mixed. "
         "Count every chip you can see, one by one along each stack's edge. "
