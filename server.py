@@ -82,9 +82,9 @@ CHIPS = [
     {"value": 20,  "color": "xanh lá",         "hex": "#2f9a3e",
      "look": "green body, white edge stripes"},
     {"value": 50,  "color": "cam",             "hex": "#ee7d1f",
-     "look": "orange body, white edge stripes"},
+     "look": "orange body, black edge stripes"},
     {"value": 100, "color": "đen",             "hex": "#1d1d1f",
-     "look": "black body, red edge stripes"},
+     "look": "black body, red-orange edge stripes"},
 ]
 
 CONTENT_TYPES = {
@@ -627,6 +627,7 @@ def chip_prompt() -> str:
         f"{lines}\n"
         "Chips may be in one or more stacks seen from the side, spread flat, or mixed. "
         "Count every chip you can see, one by one along each stack's edge. "
+        "Stacks are often MIXED colours, so count each colour band chip by chip. "
         "Edge stripes/inserts of a different colour do not change a chip's denomination: "
         "use its main body colour. If a chip's colour is ambiguous, pick the most likely "
         "denomination and mention it in note. Do not guess chips you cannot see.\n"
