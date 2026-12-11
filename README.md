@@ -19,21 +19,11 @@ Server chỉ lưu bản băm của PIN và của token; sai PIN 5 lần liên ti
 printf '%s' "$PIN" | docker exec -i calculator python /app/server.py set-pin
 ```
 
-## Đếm chip bằng ảnh
+## Ảnh chip mẫu (chuẩn bị model đếm chip)
 
-Bấm vào avatar của người chơi trong buổi đang chơi để chụp ảnh chồng chip hoặc chọn ảnh có sẵn trong máy. Server gửi ảnh tới
-Gemini API (gói miễn phí của Google), nhận số chip từng loại theo màu, hiện ra để kiểm lại/sửa
-rồi điền vào "Dư cuối" (hoặc cộng thêm, khi chụp nhiều chồng riêng).
-
-Bộ chip (Tournament Poker 1996V) khai báo ở `CHIPS` trong `server.py`: 1 trắng, 5 hồng,
-10 xanh dương nhạt, 20 xanh lá, 50 cam, 100 đen. Cần biến môi trường `GEMINI_API_KEY` (lấy ở https://aistudio.google.com/apikey);
-không có thì nút chụp ảnh không hiện. `GEMINI_MODEL` đổi model: danh sách cách nhau dấu phẩy, model quá tải (503) hoặc hết lượt (429) thì
-thử model kế (mặc định `gemini-flash-latest,gemini-flash-lite-latest,gemini-3.6-flash`).
-Mỗi IP tối đa 10 lần đếm/phút. Ảnh chỉ đi qua server tới Google, không lưu lại.
-
-Ảnh chip mẫu (để xem hoặc huấn luyện model đếm chip riêng): tab Người chơi → "Gửi ảnh chip mẫu",
-chọn nhiều ảnh cùng lúc. Cần mã PIN; ảnh lưu ở `samples/` cạnh file DB (`/data/samples`, trên host là
-`/opt/calculator/data/samples`).
+Tab Người chơi → "Gửi ảnh chip mẫu" (cần mã PIN): chọn nhiều ảnh, nhập số chip thật từng màu cho
+mỗi ảnh. Ảnh lưu ở `/data/samples` (host: `/opt/calculator/data/samples`), số chip ở file `.json`
+cùng tên. Kế hoạch làm model đếm chip chạy trên điện thoại: [docs/chip-model.md](docs/chip-model.md).
 
 ## Chạy
 

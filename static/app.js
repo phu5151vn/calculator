@@ -502,9 +502,7 @@ function playerCard(r, s) {
   const has = r.balance != null;
   return `<article class="pcard" data-pid="${r.player_id}">
     <div class="pcard-top">
-      ${S.data.settings.chip_scan
-        ? `<button class="avatar-btn" data-action="scan-chips" aria-label="Chụp hoặc chọn ảnh chip của ${esc(r.name)} để đếm">${avatar(r.name)}<span class="cam">${I.camera}</span></button>`
-        : avatar(r.name)}
+      ${avatar(r.name)}
       <div class="pname"><b>${esc(r.name)}</b><small class="num" data-cost>${costText(r.vip, s.unit)}</small></div>
       <div class="net num ${has ? tone(r.net) : ''}" data-net>${has ? signed(r.net) : '—'}</div>
     </div>
@@ -1294,91 +1292,6 @@ function sampleCountsSheet(url, i, n) {
 
 const chipTotal = (counts) => S.data.settings.chips.reduce((t, c) => t + c.value * (counts[c.value] || 0), 0);
 
-async function scanChips(pid) {
-  const file = await pickPhoto(); // pickPhoto gọi click() đồng bộ, trước await đầu tiên
-  if (!file) return;
-  const name = pname(pid);
-  const chips = S.data.settings.chips;
-  const counts = Object.fromEntries(chips.map((c) => [c.value, 0]));
-  let closeSheet = () => {};
-  const { el, close } = openSheet(`<h3>Đếm chip: ${esc(name)}</h3>
-    <div class="scan-photo"><img alt="Ảnh chip vừa chụp"><div class="scan-wait">Đang đếm chip…</div></div>
-    <div data-result></div>`);
-  closeSheet = close;
-
-  let data;
-  try {
-    const url = await shrinkPhoto(file);
-    el.querySelector('img').src = url;
-    data = await api('POST', '/chips/scan', { image: url.split(',')[1], mime: 'image/jpeg' }, { keepalive: false });
-  } catch (err) {
-    el.querySelector('.scan-wait').textContent = err.message || 'Không đọc được ảnh';
-    el.querySelector('.scan-wait').classList.add('err');
-    el.querySelector('[data-result]').innerHTML = `<p class="sheet-sub">Vẫn có thể tự nhập số chip bên dưới.</p>`;
-    data = { counts: {}, note: '' };
-  }
-  el.querySelector('.scan-wait:not(.err)')?.remove();
-  for (const c of chips) counts[c.value] = data.counts?.[c.value] ?? 0;
-
-  const [, cur] = entryOf(pid);
-  const had = cur?.balance;
-  const box = el.querySelector('[data-result]');
-  box.insertAdjacentHTML('beforeend', `
-    ${data.note ? `<p class="scan-note">${esc(data.note)}</p>` : ''}
-    <p class="sheet-sub">Kiểm lại số chip từng loại, sửa nếu AI đếm sai.</p>
-    <div class="chip-rows">${chips.map((c) => `<div class="chip-row" data-v="${c.value}">
-      <span class="chip-dot" style="--c:${esc(c.hex)}">${c.value}</span>
-      <div class="stepper"><button type="button" data-d="-1" aria-label="Bớt 1 chip ${c.value}">−</button>
-        <input class="num" inputmode="numeric" pattern="[0-9]*" value="${counts[c.value]}" aria-label="Số chip ${c.value}">
-        <button type="button" data-d="1" aria-label="Thêm 1 chip ${c.value}">+</button></div>
-      <span class="num sub" data-sub></span></div>`).join('')}</div>
-    <div class="scan-total"><span>Tổng</span><b class="num" data-total></b></div>
-    <div class="actions">
-      <button class="action brass" data-apply="set">Điền vào dư cuối</button>
-      ${had != null ? `<button class="action" data-apply="add">Cộng thêm vào số đang có (${fmt(had)})</button>` : ''}
-      <button class="action cancel" data-cancel>Huỷ</button></div>`);
-
-  const update = () => {
-    for (const row of el.querySelectorAll('.chip-row')) {
-      const v = +row.dataset.v;
-      row.querySelector('[data-sub]').textContent = fmt(v * counts[v]);
-      const input = row.querySelector('input');
-      if (document.activeElement !== input) input.value = counts[v];
-      row.querySelector('[data-d="-1"]').disabled = counts[v] <= 0;
-    }
-    el.querySelector('[data-total]').textContent = fmt(chipTotal(counts));
-  };
-  update();
-
-  box.addEventListener('click', (e) => {
-    const b = e.target.closest('button');
-    if (!b) return;
-    if (b.dataset.d) {
-      const v = +b.closest('.chip-row').dataset.v;
-      counts[v] = Math.max(0, Math.min(999, counts[v] + +b.dataset.d));
-      update();
-    } else if (b.dataset.apply) {
-      const [s, e2] = entryOf(pid);
-      if (!e2 || s.closed_at) { toast('Buổi đã chốt, không điền được', 'err'); return; }
-      const total = chipTotal(counts);
-      e2.balance = b.dataset.apply === 'add' ? (e2.balance ?? 0) + total : total;
-      closeSheet();
-      render();
-      queueSave(s.id);
-      toast(`${name}: dư cuối ${fmt(e2.balance)}`, 'ok');
-    } else if (b.hasAttribute('data-cancel')) {
-      closeSheet();
-    }
-  });
-  box.addEventListener('input', (e) => {
-    const row = e.target.closest('.chip-row');
-    if (!row) return;
-    const d = digits(e.target.value).slice(0, 3);
-    if (e.target.value !== d) e.target.value = d;
-    counts[+row.dataset.v] = d === '' ? 0 : Number(d);
-    update();
-  });
-}
 
 /* ================================================================ events */
 
@@ -1402,7 +1315,6 @@ const ACTIONS = {
   'vip-inc': (b, pid) => changeVip(pid, +1),
   'vip-dec': (b, pid) => changeVip(pid, -1),
   'remove-player': (b, pid) => removePlayer(pid),
-  'scan-chips': (b, pid) => scanChips(pid),
   'close-session': () => closeSession(),
   share: () => { const s = currentSession(); if (s) share(s); },
   reopen: () => { const s = currentSession(); if (s) reopen(s); },
