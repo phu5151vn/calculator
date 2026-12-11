@@ -19,6 +19,18 @@ Server chỉ lưu bản băm của PIN và của token; sai PIN 5 lần liên ti
 printf '%s' "$PIN" | docker exec -i calculator python /app/server.py set-pin
 ```
 
+## Đếm chip bằng ảnh
+
+Bấm vào avatar của người chơi trong buổi đang chơi để chụp ảnh chồng chip hoặc chọn ảnh có sẵn trong máy. Server gửi ảnh tới
+Gemini API (gói miễn phí của Google), nhận số chip từng loại theo màu, hiện ra để kiểm lại/sửa
+rồi điền vào "Dư cuối" (hoặc cộng thêm, khi chụp nhiều chồng riêng).
+
+Bộ chip khai báo ở `CHIPS` trong `server.py`: 1 trắng, 5 đỏ, 10 xanh nước biển, 20 xanh lá,
+50 cam, 100 đen. Cần biến môi trường `GEMINI_API_KEY` (lấy ở https://aistudio.google.com/apikey);
+không có thì nút chụp ảnh không hiện. `GEMINI_MODEL` đổi model: danh sách cách nhau dấu phẩy, model quá tải (503) hoặc hết lượt (429) thì
+thử model kế (mặc định `gemini-flash-latest,gemini-flash-lite-latest,gemini-3.6-flash`).
+Mỗi IP tối đa 10 lần đếm/phút. Ảnh chỉ đi qua server tới Google, không lưu lại.
+
 ## Chạy
 
 Chỉ cần Python 3.11+, không có dependency.

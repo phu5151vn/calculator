@@ -3,8 +3,11 @@
 
 Ghi số dư cuối buổi của từng người chơi, tính âm/dương, chốt buổi, tổng hợp theo tuần.
 
-Chỉ dùng thư viện chuẩn (http.server + sqlite3): image không cần pip install,
+Chỉ dùng thư viện chuẩn (http.server + sqlite3 + urllib): image không cần pip install,
 không có dependency nào phải theo dõi bản vá.
+
+Đếm chip từ ảnh (POST /api/chips/scan) gửi ảnh tới Gemini API, cần biến môi trường
+GEMINI_API_KEY (gói miễn phí); GEMINI_MODEL đổi model (danh sách cách nhau dấu phẩy, thử lần lượt).
 
 Ai có link là ghi được số của buổi đang chơi. Các thao tác sửa (đổi tên, đổi giá VIP,
 mở lại, xoá buổi, sửa người chơi) cần token: POST /api/auth/pin với mã PIN đúng thì nhận
@@ -20,6 +23,7 @@ Backup nhất quán (dùng SQLite backup API, an toàn khi app đang ghi), xuấ
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -36,7 +40,9 @@ import unicodedata
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import Request, urlopen
 
 DB_PATH = os.environ.get("CALC_DB", "/data/calculator.db")
 STATIC_DIR = Path(os.environ.get("CALC_STATIC", Path(__file__).with_name("static"))).resolve()
@@ -53,6 +59,28 @@ PIN_ITER = 200_000
 PIN_MAX_FAIL = 5          # sai quá số lần này thì khoá IP đó
 PIN_LOCK_SECONDS = 300
 TOKEN_TTL = 12 * 3600     # giây
+
+# Đếm chip từ ảnh: gửi ảnh tới Gemini API (gói miễn phí của Google, lấy key ở
+# https://aistudio.google.com/apikey). Không đặt GEMINI_API_KEY thì nút chụp ảnh báo chưa bật.
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+# Thử lần lượt: gói miễn phí hay báo 503 "quá tải" hoặc 429 hết lượt theo từng model.
+GEMINI_MODELS = [m.strip() for m in os.environ.get(
+    "GEMINI_MODEL", "gemini-flash-latest,gemini-flash-lite-latest,gemini-3.6-flash").split(",") if m.strip()]
+GEMINI_TIMEOUT = 40       # giây, mỗi model
+GEMINI_RETRY_CODES = {404, 429, 500, 503, 504}  # 404: model đã bị Google bỏ
+MAX_PHOTO_BODY = 4 * 1024 * 1024
+SCAN_PER_MINUTE = 10      # mỗi IP, để người lạ có link không đốt hết hạn mức miễn phí
+# Bộ chip đang dùng: mệnh giá và màu (màu chính của chip, dùng để AI phân biệt).
+CHIPS = [
+    {"value": 1,   "color": "trắng",          "hex": "#f2f2ee"},
+    {"value": 5,   "color": "đỏ",             "hex": "#c8323a"},
+    {"value": 10,  "color": "xanh nước biển", "hex": "#2f5da8"},
+    {"value": 20,  "color": "xanh lá cây",    "hex": "#2f8a3e"},
+    {"value": 50,  "color": "cam",            "hex": "#e0731f"},
+    {"value": 100, "color": "đen",            "hex": "#1d1d1f"},
+]
+COLOR_EN = {"trắng": "white", "đỏ": "red", "xanh nước biển": "blue", "xanh lá cây": "green",
+            "cam": "orange", "đen": "black"}
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -225,7 +253,10 @@ def load_state(con) -> dict:
             s["entries"].append({
                 "player_id": r["player_id"], "vip": r["vip"], "balance": r["balance"], "adjust": r["adjust"],
             })
-    return {"settings": {"unit": get_unit(con)}, "players": players, "sessions": sessions}
+    return {
+        "settings": {"unit": get_unit(con), "chips": CHIPS, "chip_scan": bool(GEMINI_API_KEY)},
+        "players": players, "sessions": sessions,
+    }
 
 
 def get_session(con, sid: int):
@@ -566,12 +597,127 @@ def h_auth_logout(con, body):
     return {"ok": True}  # handle_api đã xoá token
 
 
+# ---------------------------------------------------------------- đếm chip từ ảnh
+
+_scan_hits: dict[str, list[float]] = {}
+_scan_lock = threading.Lock()
+
+
+def scan_rate_limit(ip: str) -> None:
+    now = time.monotonic()
+    with _scan_lock:
+        hits = [t for t in _scan_hits.get(ip, []) if now - t < 60]
+        if len(hits) >= SCAN_PER_MINUTE:
+            raise ApiError(429, "Chụp nhanh quá, đợi một phút rồi thử lại")
+        hits.append(now)
+        _scan_hits[ip] = hits
+
+
+def chip_prompt() -> str:
+    lines = "\n".join(f"- {c['value']}: {COLOR_EN.get(c['color'], c['color'])} chip"
+                      for c in CHIPS)
+    return (
+        "You are counting casino poker chips in a photo, to cash out a player.\n"
+        "Denominations are identified by the chip's main colour:\n"
+        f"{lines}\n"
+        "Chips may be in one or more stacks seen from the side, spread flat, or mixed. "
+        "Count every chip you can see, one by one along each stack's edge. "
+        "Edge stripes/inserts of a different colour do not change a chip's denomination: "
+        "use its main body colour. If a chip's colour is ambiguous, pick the most likely "
+        "denomination and mention it in note. Do not guess chips you cannot see.\n"
+        "Return counts for every denomination (0 if none), and a short note in Vietnamese "
+        "only if something is uncertain (blurry, hidden chips, ambiguous colour), else an empty string."
+    )
+
+
+def gemini_generate(payload: bytes):
+    """Gọi generateContent, model lỗi tạm thời thì chuyển model kế. Trả (json | None, mã lỗi cuối)."""
+    last_code = None
+    for model in GEMINI_MODELS:
+        url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+               f"{quote(model, safe='')}:generateContent")
+        req = Request(url, data=payload, method="POST", headers={
+            "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY,
+        })
+        try:
+            with urlopen(req, timeout=GEMINI_TIMEOUT) as res:
+                return json.loads(res.read()), None
+        except HTTPError as e:
+            detail = e.read()[:300].decode("utf-8", "replace").replace("\n", " ")
+            sys.stderr.write(f"Gemini {model} HTTP {e.code}: {detail}\n")
+            last_code = e.code
+            if e.code not in GEMINI_RETRY_CODES:
+                break
+        except (URLError, TimeoutError) as e:
+            sys.stderr.write(f"Gemini {model}: {e!r}\n")
+            last_code = None
+    return None, last_code
+
+
+def h_chip_scan(con, body):
+    if not GEMINI_API_KEY:
+        raise ApiError(503, "Chưa bật đếm chip: máy chủ chưa có GEMINI_API_KEY")
+    image = body.get("image")
+    mime = body.get("mime") or "image/jpeg"
+    if mime not in ("image/jpeg", "image/png", "image/webp") or not isinstance(image, str) or not image:
+        raise ApiError(400, "Thiếu ảnh")
+    try:
+        base64.b64decode(image, validate=True)
+    except ValueError:
+        raise ApiError(400, "Ảnh không hợp lệ")
+
+    values = [c["value"] for c in CHIPS]
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "counts": {
+                "type": "OBJECT",
+                "properties": {f"v{v}": {"type": "INTEGER"} for v in values},
+                "required": [f"v{v}" for v in values],
+            },
+            "note": {"type": "STRING"},
+        },
+        "required": ["counts", "note"],
+    }
+    req = {
+        "contents": [{"parts": [
+            {"inline_data": {"mime_type": mime, "data": image}},
+            {"text": chip_prompt()},
+        ]}],
+        "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema},
+    }
+    out, last_code = gemini_generate(json.dumps(req).encode())
+    if out is None:
+        if last_code == 429:
+            raise ApiError(429, "Hết lượt miễn phí của Gemini, thử lại sau")
+        if last_code in (503, 500, 504, None):
+            raise ApiError(503, "Dịch vụ đếm chip đang quá tải, thử lại sau ít phút")
+        raise ApiError(502, f"Dịch vụ đếm chip lỗi ({last_code})")
+
+    try:
+        text = "".join(p.get("text", "") for p in out["candidates"][0]["content"]["parts"])
+        data = json.loads(text)
+        raw = data["counts"]
+    except (KeyError, IndexError, TypeError, ValueError):
+        sys.stderr.write(f"Gemini trả về lạ: {json.dumps(out)[:500]}\n")
+        raise ApiError(502, "Không đọc được ảnh, chụp lại rõ hơn")
+    counts = {}
+    for v in values:
+        try:
+            counts[str(v)] = max(0, min(999, int(raw.get(f"v{v}", 0))))
+        except (TypeError, ValueError):
+            counts[str(v)] = 0
+    note = data.get("note") if isinstance(data.get("note"), str) else ""
+    return {"counts": counts, "total": sum(v * counts[str(v)] for v in values), "note": note[:300]}
+
+
 # Guard của từng route, kiểm ở server (không tin gì từ giao diện):
 #   None   : ai cũng gọi được
 #   "pin"  : body.pin phải đúng mã PIN (giới hạn số lần sai theo IP)
 #   "token": header "Authorization: Bearer <token>" phải là token còn hạn
 #   "token_if_reopened": như "token" nếu buổi (nhóm 1 của path) đã từng chốt rồi mở lại;
 #            buổi mới đang chơi thì ai cũng nhập số / chốt được
+#   "scan" : ai cũng gọi được nhưng giới hạn SCAN_PER_MINUTE lần/phút mỗi IP
 ROUTES = [
     ("GET",    r"/api/state",                      h_state,          None),
     ("POST",   r"/api/auth/pin",                   h_auth_pin,       "pin"),
@@ -586,6 +732,7 @@ ROUTES = [
     ("PUT",    r"/api/sessions/(\d+)/entries",     h_entries,        "token_if_reopened"),
     ("POST",   r"/api/sessions/(\d+)/close",       h_session_close,  "token_if_reopened"),
     ("POST",   r"/api/sessions/(\d+)/reopen",      h_session_reopen, "token"),
+    ("POST",   r"/api/chips/scan",                 h_chip_scan,      "scan"),
 ]
 ROUTES = [(m, re.compile(p + r"$"), h, guard) for m, p, h, guard in ROUTES]
 
@@ -622,9 +769,9 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
         self.send(status, body, "application/json; charset=utf-8", {"Cache-Control": "no-store"})
 
-    def read_json(self) -> dict:
+    def read_json(self, limit: int = MAX_BODY) -> dict:
         length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
+        if length > limit:
             raise ApiError(413, "Dữ liệu gửi lên quá lớn")
         if length == 0:
             return {}
@@ -682,6 +829,11 @@ class Handler(BaseHTTPRequestHandler):
         for m, rx, handler, guard in ROUTES:
             match = rx.match(path)
             if match and m == method:
+                if guard == "scan":
+                    body = self.read_json(MAX_PHOTO_BODY)  # đọc hết body trước, kể cả khi bị chặn
+                    scan_rate_limit(self.client_ip())
+                    # Gọi Gemini mất vài giây: không giữ kết nối DB trong lúc chờ.
+                    return self.send_json(200, h_chip_scan(None, body))
                 body = self.read_json() if method != "GET" else {}
                 con = connect()
                 try:

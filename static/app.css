@@ -196,6 +196,16 @@ svg { display: block; }
   font-family: var(--round); font-weight: 800; font-size: 15px; color: var(--ivory);
   text-transform: uppercase;
 }
+/* Avatar trong thẻ người chơi là nút chụp ảnh đếm chip. */
+.avatar-btn { position: relative; flex: none; border-radius: 50%; }
+.avatar-btn:active { transform: scale(0.94); }
+.avatar-btn .cam {
+  position: absolute; right: -4px; bottom: -4px; width: 20px; height: 20px; border-radius: 50%;
+  display: grid; place-items: center; background: var(--brass); color: var(--brass-ink);
+  box-shadow: 0 0 0 2px var(--felt-raise);
+}
+.avatar-btn .cam svg { width: 13px; height: 13px; stroke-width: 2.4; }
+
 .avatar.sm { width: 32px; height: 32px; font-size: 12.5px; border-width: 2.5px; }
 
 .pname { flex: 1; min-width: 0; }
@@ -449,6 +459,36 @@ html.kb-open .sheet-body { padding-bottom: 14px; }
 .summary-box div { display: flex; justify-content: space-between; gap: 12px; }
 .summary-box div span:first-child { color: var(--ivory-dim); font-family: var(--text); }
 .summary-box b { font-weight: 700; }
+
+/* ---------------------------------------------------------------- đếm chip */
+
+.scan-photo { position: relative; margin-top: 8px; border-radius: 16px; overflow: hidden; background: var(--felt-deep); min-height: 120px; }
+.scan-photo img { display: block; width: 100%; max-height: 34vh; object-fit: contain; }
+.scan-wait {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  background: rgba(3, 10, 8, 0.55); font-weight: 600; color: var(--brass);
+  animation: scan-pulse 1.2s ease-in-out infinite alternate;
+}
+.scan-wait.err { position: static; padding: 14px; color: var(--neg); background: transparent; animation: none; }
+@keyframes scan-pulse { from { opacity: 0.6; } }
+.scan-note { margin: 12px 0 0; padding: 10px 12px; border-radius: 12px; background: rgba(217, 168, 78, 0.12); color: var(--brass); font-size: 14.5px; }
+.chip-rows { display: grid; gap: 8px; }
+.chip-row { display: flex; align-items: center; gap: 12px; }
+.chip-dot {
+  --c: #2f5da8;
+  width: 40px; height: 40px; flex: none; border-radius: 50%; display: grid; place-items: center;
+  background: var(--c); border: 3px dashed rgba(243, 235, 216, 0.75); box-shadow: 0 0 0 1.5px var(--c);
+  font-family: var(--round); font-weight: 800; font-size: 13px; color: #fff;
+  text-shadow: 0 0 3px rgba(0, 0, 0, 0.9);
+}
+.chip-row .stepper input {
+  width: 46px; height: 100%; border: 0; outline: 0; background: transparent; text-align: center;
+  font-size: 19px; font-weight: 700; caret-color: var(--brass);
+}
+.chip-row .sub { flex: 1; text-align: right; font-weight: 600; color: var(--ivory-dim); }
+.scan-total { display: flex; justify-content: space-between; align-items: baseline; margin-top: 14px; padding: 12px 14px; border-radius: 15px; background: var(--felt-raise); }
+.scan-total span { color: var(--ivory-dim); }
+.scan-total b { font-size: 24px; color: var(--brass); }
 
 /* ---------------------------------------------------------------- toast, mưa chip */
 

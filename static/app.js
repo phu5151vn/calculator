@@ -36,6 +36,7 @@ const I = {
   back: svg('<path d="m15 6-6 6 6 6"/>'),
   down: svg('<path d="m6 9 6 6 6-6"/>'),
   check: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),
+  camera: svg('<path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h1.8l1.4-2h4.6l1.4 2h1.8A2.5 2.5 0 0 1 20 8.5v9a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 17.5z"/><circle cx="12" cy="12.5" r="3.5"/>'),
   lock: svg('<rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>'),
   userPlus: svg('<path d="M15 20v-1.5a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4V20"/><circle cx="8.5" cy="7.5" r="3.5"/><path d="M19 8v6M22 11h-6"/>'),
   share: svg('<path d="M12 3v12"/><path d="m7.5 7.5 4.5-4.5 4.5 4.5"/><path d="M5 12v6.5A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V12"/>'),
@@ -500,7 +501,9 @@ function playerCard(r, s) {
   const has = r.balance != null;
   return `<article class="pcard" data-pid="${r.player_id}">
     <div class="pcard-top">
-      ${avatar(r.name)}
+      ${S.data.settings.chip_scan
+        ? `<button class="avatar-btn" data-action="scan-chips" aria-label="Chụp hoặc chọn ảnh chip của ${esc(r.name)} để đếm">${avatar(r.name)}<span class="cam">${I.camera}</span></button>`
+        : avatar(r.name)}
       <div class="pname"><b>${esc(r.name)}</b><small class="num" data-cost>${costText(r.vip, s.unit)}</small></div>
       <div class="net num ${has ? tone(r.net) : ''}" data-net>${has ? signed(r.net) : '—'}</div>
     </div>
@@ -1174,6 +1177,140 @@ async function playerMenu(pid) {
   }
 }
 
+/* ================================================================ đếm chip từ ảnh */
+
+// Ô chọn ảnh dùng chung. Phải gọi click() ngay trong cú chạm thì iOS mới mở được.
+// Không đặt thuộc tính capture: thiếu nó thì điện thoại hỏi "Chụp ảnh" hay "Thư viện ảnh",
+// có nó thì iOS chỉ mở thẳng camera.
+let photoInput = null;
+function pickPhoto() {
+  if (!photoInput) {
+    photoInput = document.createElement('input');
+    photoInput.type = 'file';
+    photoInput.accept = 'image/*';
+    photoInput.hidden = true;
+    document.body.appendChild(photoInput);
+  }
+  const input = photoInput;
+  input.value = '';
+  return new Promise((resolve) => {
+    const done = (file) => {
+      input.onchange = input.oncancel = null;
+      resolve(file);
+    };
+    input.onchange = () => done(input.files?.[0] || null);
+    input.oncancel = () => done(null);
+    input.click();
+  });
+}
+
+/** Thu nhỏ ảnh (cạnh dài ≤ max px) thành JPEG base64: ảnh iPhone 3-5 MB còn ~300 KB. */
+async function shrinkPhoto(file, max = 1600) {
+  const src = await new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = () => reject(fr.error);
+    fr.readAsDataURL(file);
+  });
+  const img = new Image();
+  img.src = src;
+  await img.decode();
+  const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(img.naturalWidth * k);
+  canvas.height = Math.round(img.naturalHeight * k);
+  canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.85);
+}
+
+const chipTotal = (counts) => S.data.settings.chips.reduce((t, c) => t + c.value * (counts[c.value] || 0), 0);
+
+async function scanChips(pid) {
+  const file = await pickPhoto(); // pickPhoto gọi click() đồng bộ, trước await đầu tiên
+  if (!file) return;
+  const name = pname(pid);
+  const chips = S.data.settings.chips;
+  const counts = Object.fromEntries(chips.map((c) => [c.value, 0]));
+  let closeSheet = () => {};
+  const { el, close } = openSheet(`<h3>Đếm chip: ${esc(name)}</h3>
+    <div class="scan-photo"><img alt="Ảnh chip vừa chụp"><div class="scan-wait">Đang đếm chip…</div></div>
+    <div data-result></div>`);
+  closeSheet = close;
+
+  let data;
+  try {
+    const url = await shrinkPhoto(file);
+    el.querySelector('img').src = url;
+    data = await api('POST', '/chips/scan', { image: url.split(',')[1], mime: 'image/jpeg' });
+  } catch (err) {
+    el.querySelector('.scan-wait').textContent = err.message || 'Không đọc được ảnh';
+    el.querySelector('.scan-wait').classList.add('err');
+    el.querySelector('[data-result]').innerHTML = `<p class="sheet-sub">Vẫn có thể tự nhập số chip bên dưới.</p>`;
+    data = { counts: {}, note: '' };
+  }
+  el.querySelector('.scan-wait:not(.err)')?.remove();
+  for (const c of chips) counts[c.value] = data.counts?.[c.value] ?? 0;
+
+  const [, cur] = entryOf(pid);
+  const had = cur?.balance;
+  const box = el.querySelector('[data-result]');
+  box.insertAdjacentHTML('beforeend', `
+    ${data.note ? `<p class="scan-note">${esc(data.note)}</p>` : ''}
+    <p class="sheet-sub">Kiểm lại số chip từng loại, sửa nếu AI đếm sai.</p>
+    <div class="chip-rows">${chips.map((c) => `<div class="chip-row" data-v="${c.value}">
+      <span class="chip-dot" style="--c:${esc(c.hex)}">${c.value}</span>
+      <div class="stepper"><button type="button" data-d="-1" aria-label="Bớt 1 chip ${c.value}">−</button>
+        <input class="num" inputmode="numeric" pattern="[0-9]*" value="${counts[c.value]}" aria-label="Số chip ${c.value}">
+        <button type="button" data-d="1" aria-label="Thêm 1 chip ${c.value}">+</button></div>
+      <span class="num sub" data-sub></span></div>`).join('')}</div>
+    <div class="scan-total"><span>Tổng</span><b class="num" data-total></b></div>
+    <div class="actions">
+      <button class="action brass" data-apply="set">Điền vào dư cuối</button>
+      ${had != null ? `<button class="action" data-apply="add">Cộng thêm vào số đang có (${fmt(had)})</button>` : ''}
+      <button class="action cancel" data-cancel>Huỷ</button></div>`);
+
+  const update = () => {
+    for (const row of el.querySelectorAll('.chip-row')) {
+      const v = +row.dataset.v;
+      row.querySelector('[data-sub]').textContent = fmt(v * counts[v]);
+      const input = row.querySelector('input');
+      if (document.activeElement !== input) input.value = counts[v];
+      row.querySelector('[data-d="-1"]').disabled = counts[v] <= 0;
+    }
+    el.querySelector('[data-total]').textContent = fmt(chipTotal(counts));
+  };
+  update();
+
+  box.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.d) {
+      const v = +b.closest('.chip-row').dataset.v;
+      counts[v] = Math.max(0, Math.min(999, counts[v] + +b.dataset.d));
+      update();
+    } else if (b.dataset.apply) {
+      const [s, e2] = entryOf(pid);
+      if (!e2 || s.closed_at) { toast('Buổi đã chốt, không điền được', 'err'); return; }
+      const total = chipTotal(counts);
+      e2.balance = b.dataset.apply === 'add' ? (e2.balance ?? 0) + total : total;
+      closeSheet();
+      render();
+      queueSave(s.id);
+      toast(`${name}: dư cuối ${fmt(e2.balance)}`, 'ok');
+    } else if (b.hasAttribute('data-cancel')) {
+      closeSheet();
+    }
+  });
+  box.addEventListener('input', (e) => {
+    const row = e.target.closest('.chip-row');
+    if (!row) return;
+    const d = digits(e.target.value).slice(0, 3);
+    if (e.target.value !== d) e.target.value = d;
+    counts[+row.dataset.v] = d === '' ? 0 : Number(d);
+    update();
+  });
+}
+
 /* ================================================================ events */
 
 const ACTIONS = {
@@ -1196,6 +1333,7 @@ const ACTIONS = {
   'vip-inc': (b, pid) => changeVip(pid, +1),
   'vip-dec': (b, pid) => changeVip(pid, -1),
   'remove-player': (b, pid) => removePlayer(pid),
+  'scan-chips': (b, pid) => scanChips(pid),
   'close-session': () => closeSession(),
   share: () => { const s = currentSession(); if (s) share(s); },
   reopen: () => { const s = currentSession(); if (s) reopen(s); },
