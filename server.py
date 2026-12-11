@@ -732,9 +732,19 @@ def h_sample_upload(con, body):
     SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
     if sum(1 for _ in SAMPLES_DIR.glob("*.jpg")) >= MAX_SAMPLES:
         raise ApiError(507, "Thư mục ảnh mẫu đã đầy")
-    name = f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}.jpg"
-    (SAMPLES_DIR / name).write_bytes(data)
-    return {"ok": True, "name": name}
+    counts = None
+    if body.get("counts") is not None:
+        raw = body["counts"]
+        if not isinstance(raw, dict):
+            raise ApiError(400, "Số chip không hợp lệ")
+        counts = {str(c["value"]): as_int(raw.get(str(c["value"]), 0), 0, 999, f"Số chip {c['value']}")
+                  for c in CHIPS}
+    stem = f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
+    (SAMPLES_DIR / f"{stem}.jpg").write_bytes(data)
+    if counts is not None:
+        # Số chip thật của ảnh: dùng để huấn luyện và đo độ chính xác của bộ đếm.
+        (SAMPLES_DIR / f"{stem}.json").write_text(json.dumps({"counts": counts}, ensure_ascii=False))
+    return {"ok": True, "name": f"{stem}.jpg"}
 
 
 # Guard của từng route, kiểm ở server (không tin gì từ giao diện):

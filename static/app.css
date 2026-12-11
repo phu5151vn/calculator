@@ -486,6 +486,9 @@ html.kb-open .sheet-body { padding-bottom: 14px; }
   font-size: 19px; font-weight: 700; caret-color: var(--brass);
 }
 .chip-row .sub { flex: 1; text-align: right; font-weight: 600; color: var(--ivory-dim); }
+.count-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+.count-cell { display: flex; align-items: center; gap: 10px; }
+.count-cell .input { height: 46px; text-align: center; }
 .scan-total { display: flex; justify-content: space-between; align-items: baseline; margin-top: 14px; padding: 12px 14px; border-radius: 15px; background: var(--felt-raise); }
 .scan-total span { color: var(--ivory-dim); }
 .scan-total b { font-size: 24px; color: var(--brass); }

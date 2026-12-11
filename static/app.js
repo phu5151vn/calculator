@@ -1236,22 +1236,60 @@ async function uploadSamples() {
   if (!files.length) return;
   let ok = 0;
   let failed = 0;
-  const t = document.createElement('div');
-  t.className = 'toast';
-  $('#toasts').appendChild(t);
   for (const [i, f] of files.entries()) {
-    t.textContent = `Đang gửi ảnh ${i + 1}/${files.length}…`;
+    let url;
+    try { url = await shrinkPhoto(f, 2048, 0.9); } catch { failed++; continue; }
+    const ans = await sampleCountsSheet(url, i, files.length);
+    if (ans.action === 'stop') break;
+    if (ans.action === 'skip') continue;
     try {
-      const url = await shrinkPhoto(f, 2048, 0.9);
-      await api('POST', '/samples', { image: url.split(',')[1] }, { keepalive: false });
+      await api('POST', '/samples', { image: url.split(',')[1], counts: ans.counts }, { keepalive: false });
       ok++;
     } catch (err) {
       failed++;
-      if (err.status === 401) { t.remove(); toast('Phiên PIN hết hạn, nhập lại rồi gửi', 'err'); render(); return; }
+      if (err.status === 401) { toast('Phiên PIN hết hạn, nhập lại rồi gửi', 'err'); render(); return; }
     }
   }
-  t.remove();
-  toast(failed ? `Đã gửi ${ok} ảnh, lỗi ${failed} ảnh` : `Đã gửi ${ok} ảnh mẫu`, failed ? 'err' : 'ok');
+  if (ok || failed) toast(failed ? `Đã gửi ${ok} ảnh, lỗi ${failed} ảnh` : `Đã gửi ${ok} ảnh mẫu`, failed ? 'err' : 'ok');
+}
+
+/** Hỏi số chip thật từng màu của một ảnh mẫu. Trả {action: send|skip|stop, counts|null}. */
+function sampleCountsSheet(url, i, n) {
+  const chips = S.data.settings.chips;
+  return new Promise((resolve) => {
+    let out = { action: 'stop', counts: null };
+    const { el, close } = openSheet(`<h3>Ảnh mẫu ${i + 1}/${n}</h3>
+      <div class="scan-photo"><img alt="Ảnh chip mẫu" src="${url}"></div>
+      <p class="sheet-sub" style="margin-top:12px">Nhập số chip thật từng màu trong ảnh (trống = 0). Số đúng giúp huấn luyện và đo độ chính xác.</p>
+      <div class="count-grid">${chips.map((c) => `<label class="count-cell">
+        <span class="chip-dot" style="--c:${esc(c.hex)}">${c.value}</span>
+        <input class="input num" data-v="${c.value}" inputmode="numeric" pattern="[0-9]*" placeholder="0" autocomplete="off" aria-label="Số chip ${c.value}"></label>`).join('')}</div>
+      <div class="scan-total"><span>Tổng</span><b class="num" data-total>0</b></div>
+      <div class="actions">
+        <button class="action brass" data-a="send">Gửi kèm số chip</button>
+        <button class="action" data-a="nocount">Gửi không kèm số</button>
+        <button class="action" data-a="skip">Bỏ ảnh này</button>
+        <button class="action cancel" data-a="stop">Dừng</button></div>`,
+      { onClose: () => resolve(out) });
+    const read = () => Object.fromEntries([...el.querySelectorAll('[data-v]')].map((x) => [x.dataset.v, Number(digits(x.value) || 0)]));
+    el.addEventListener('input', (e) => {
+      if (!e.target.matches('[data-v]')) return;
+      const d = digits(e.target.value).slice(0, 3);
+      if (e.target.value !== d) e.target.value = d;
+      el.querySelector('[data-total]').textContent = fmt(chipTotal(read()));
+    });
+    el.addEventListener('click', (e) => {
+      const a = e.target.closest('[data-a]')?.dataset.a;
+      if (!a) return;
+      if (a === 'send') {
+        const counts = read();
+        if (!Object.values(counts).some((x) => x > 0)) { toast('Chưa nhập số chip nào', 'err'); return; }
+        out = { action: 'send', counts };
+      } else if (a === 'nocount') out = { action: 'send', counts: null };
+      else out = { action: a, counts: null };
+      close();
+    });
+  });
 }
 
 const chipTotal = (counts) => S.data.settings.chips.reduce((t, c) => t + c.value * (counts[c.value] || 0), 0);
