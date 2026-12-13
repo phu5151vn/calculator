@@ -8,10 +8,16 @@ Sổ ghi số dư cuối buổi chơi, tối ưu cho iPhone.
 - Giá 1 VIP mặc định 200, chỉnh được; mỗi buổi giữ giá riêng.
 
 Không có đăng nhập: ai mở được trang là ghi được số của buổi đang chơi. Tab Người chơi và các
-thao tác sửa (đổi tên, đổi giá VIP, mở lại buổi đã chốt, xoá buổi, sửa người chơi) cần mã PIN:
-nhập PIN đúng thì server cấp token 12 giờ, các API sửa kiểm token ở server (`Authorization: Bearer`).
+thao tác sửa (đổi tên, đổi giá VIP, mở lại buổi đã chốt, xoá buổi, tạo tên người chơi mới, sửa
+người chơi) cần mã PIN; không có PIN thì chỉ thêm được người đã có tên vào buổi.
+Nhập PIN đúng thì server cấp token 12 giờ, các API sửa kiểm token ở server (`Authorization: Bearer`).
 Server chỉ lưu bản băm của PIN và của token; sai PIN 5 lần liên tiếp thì IP đó bị khoá 5 phút;
 đổi PIN thì mọi token cũ bị thu hồi.
+
+Nhiều máy cùng mở một buổi: máy nào sửa thì các máy khác cập nhật ngay (luồng Server-Sent Events
+`/api/events`; app đóng/ẩn thì ngắt, mở lại thì nối lại; mỗi phút vẫn kiểm tra lại phòng khi SSE
+bị chặn). Số liệu lưu theo từng người chơi, nên hai máy nhập hai người khác nhau cùng lúc không
+đè mất số của nhau; ô đang gõ không bị giật hay đóng bàn phím khi máy khác sửa.
 
 Đặt hoặc đổi mã PIN (đọc từ stdin, 4–12 chữ số):
 

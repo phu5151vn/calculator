@@ -1,7 +1,9 @@
 'use strict';
 /* Công cụ tính toán — số dư cuối buổi, âm/dương, chốt buổi, tổng tuần.
  * Vanilla JS, không build. Toàn bộ dữ liệu nằm trên server (/api/state); client giữ một bản
- * trong S.data, sửa trực tiếp khi nhập số rồi tự lưu (debounce) lên server. */
+ * trong S.data, sửa trực tiếp khi nhập số rồi tự lưu (debounce) lên server, từng người một.
+ * Máy khác sửa thì server báo qua luồng SSE /api/events; client lấy lại state rồi gộp với phần
+ * mình chưa lưu xong (applyState), không làm mất ô đang gõ. */
 
 /* ================================================================ utils */
 
@@ -254,8 +256,12 @@ const auth = {
   clear: () => sessionStorage.removeItem(TOKEN_KEY),
 };
 
+// Mỗi tab một id: server không báo lại cho chính tab vừa sửa.
+const CLIENT_ID = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
+
 async function api(method, path, body, { keepalive = method !== 'GET' } = {}) {
   const headers = body !== undefined ? { 'Content-Type': 'application/json' } : {};
+  headers['X-Client-Id'] = CLIENT_ID;
   const token = auth.get();
   if (token) headers.Authorization = `Bearer ${token}`;
   let res;
@@ -320,7 +326,18 @@ async function checkAuth() {
   try { await api('GET', '/auth'); } catch (err) { if (err.status === 401) render(); }
 }
 
-const save = { timer: 0, dirty: new Set(), chain: Promise.resolve(), busy: 0, status: 'saved' };
+/* Lưu tự động: mỗi lần sửa đánh dấu (buổi, người, trường); flush gửi PATCH riêng từng người, chỉ
+ * các trường đã sửa, để hai máy sửa hai người khác nhau cùng lúc không đè nhau.
+ * dirty: chưa gửi; inflight: đang gửi. Cả hai được giữ nguyên khi nhận state mới từ server. */
+const save = { timer: 0, dirty: new Map(), inflight: new Map(), chain: Promise.resolve(), busy: 0, status: 'saved' };
+const dirtyKey = (sid, pid) => `${sid}:${pid}`;
+
+function markDirty(map, sid, pid, fields) {
+  const k = dirtyKey(sid, pid);
+  const d = map.get(k) || { sid, pid, fields: new Set() };
+  fields.forEach((f) => d.fields.add(f));
+  map.set(k, d);
+}
 
 function syncHtml() {
   if (save.status === 'error') return 'Chưa lưu được, chạm để thử lại';
@@ -336,8 +353,8 @@ function setSync(status) {
   }
 }
 
-function queueSave(id) {
-  save.dirty.add(id);
+function queueSave(sid, pid, field) {
+  markDirty(save.dirty, sid, pid, [field]);
   setSync('pending');
   clearTimeout(save.timer);
   save.timer = setTimeout(() => flushSave().catch(() => {}), 600);
@@ -348,42 +365,65 @@ function flushSave() {
   clearTimeout(save.timer);
   const run = save.chain.then(async () => {
     if (!save.dirty.size) return;
-    const ids = [...save.dirty];
-    save.dirty.clear();
+    const items = [...save.dirty.values()];
+    save.inflight = save.dirty;
+    save.dirty = new Map();
     save.busy++;
     setSync('saving');
+    const putBack = () => items.forEach((d) => markDirty(save.dirty, d.sid, d.pid, d.fields));
     try {
-      for (const id of ids) {
-        const s = sessionById(id);
-        if (!s || s.closed_at) continue;
-        const entries = s.entries.map((e) => ({ player_id: e.player_id, vip: e.vip, balance: e.balance }));
-        await api('PUT', `/sessions/${id}/entries`, { entries });
+      for (const d of items) {
+        const s = sessionById(d.sid);
+        const e = s?.entries.find((x) => x.player_id === d.pid);
+        if (!e || s.closed_at) continue;
+        const body = {};
+        d.fields.forEach((f) => { body[f] = e[f]; });
+        await api('PATCH', `/sessions/${d.sid}/entries/${d.pid}`, body);
       }
       if (!save.dirty.size) setSync('saved');
     } catch (err) {
       if (err.status === 401) {
         // Phiên PIN hết hạn khi đang sửa buổi mở lại: giữ thay đổi, chờ nhập lại PIN rồi lưu.
-        ids.forEach((id) => save.dirty.add(id));
+        putBack();
         setSync('error');
         toast(err.message, 'err');
         render();
       } else if (err.status === 409 || err.status === 404) {
-        // Máy khác đã chốt/xoá buổi này: bỏ thay đổi cục bộ, lấy lại dữ liệu thật.
+        // Máy khác đã chốt/xoá buổi hoặc bỏ người này khỏi buổi: bỏ thay đổi cục bộ, lấy lại dữ liệu thật.
         setSync('saved');
         toast(err.message, 'err');
+        save.inflight = new Map();
         reload();
       } else {
-        ids.forEach((id) => save.dirty.add(id));
+        putBack();
         setSync('error');
         save.timer = setTimeout(() => flushSave().catch(() => {}), 5000);
       }
       throw err;
     } finally {
+      save.inflight = new Map();
       save.busy--;
     }
   });
   save.chain = run.catch(() => {});
   return run;
+}
+
+/** Nhận state mới từ server, giữ lại những trường mình đã sửa mà server chưa có (chưa gửi/đang gửi). */
+function applyState(state) {
+  if (S.data) {
+    for (const map of [save.dirty, save.inflight]) {
+      for (const [k, d] of map) {
+        const local = sessionById(d.sid)?.entries.find((x) => x.player_id === d.pid);
+        const ns = state.sessions.find((x) => x.id === d.sid);
+        const e = ns?.entries.find((x) => x.player_id === d.pid);
+        if (!local || !e || ns.closed_at) { if (map === save.dirty) map.delete(k); continue; }
+        d.fields.forEach((f) => { e[f] = local[f]; });
+      }
+    }
+  }
+  S.data = state;
+  S.loadError = null;
 }
 
 /** Gọi API làm thay đổi dữ liệu: lưu phần đang gõ trước, rồi nhận state mới từ server. */
@@ -398,7 +438,7 @@ async function mutate(method, path, body, okMsg) {
       if (err.status !== 401 || !(await ensureAuth('Phiên đã hết hạn, nhập lại mã PIN.'))) throw err;
       r = await api(method, path, body);
     }
-    if (r.state) S.data = r.state;
+    if (r.state) applyState(r.state);
     render();
     if (okMsg) toast(okMsg, 'ok');
     return r;
@@ -411,26 +451,72 @@ async function mutate(method, path, body, okMsg) {
 async function reload() {
   try {
     const r = await api('GET', '/state');
-    S.data = r.state;
-    S.loadError = null;
+    applyState(r.state);
   } catch (err) {
     if (!S.data) S.loadError = err.message;
   }
   render();
 }
 
-/** Lấy dữ liệu mới (máy khác có thể vừa sửa) nhưng không giật màn hình khi đang nhập. */
-async function quietReload() {
-  const busy = () => save.dirty.size || save.busy || $('.sheet-wrap') || document.activeElement?.matches('input');
-  if (!S.data || busy()) return;
+/* Đồng bộ với máy khác. Ô đang gõ không bao giờ bị render lại (bàn phím sẽ đóng): nếu bố cục buổi
+ * không đổi thì chỉ cập nhật số tại chỗ; đổi bố cục (thêm/bớt người, chốt...) thì chờ rời ô rồi vẽ lại. */
+const typing = () => !!document.activeElement?.matches('#app input');
+const layoutKey = () => {
+  if (S.tab !== 'session') return null;
+  const s = currentSession();
+  return s && JSON.stringify([s.id, s.name, s.unit, s.closed_at, s.reopened, s.entries.map((e) => e.player_id),
+    s.evidence.map((e) => e.id), s.entries.map((e) => pname(e.player_id)), openSessions().map((o) => [o.id, o.name])]);
+};
+
+function patchSession() {
+  const s = currentSession();
+  for (const e of s.entries) {
+    const input = $(`.pcard[data-pid="${e.player_id}"] [data-balance]`);
+    if (!input) continue;
+    const focused = input === document.activeElement;
+    const want = e.balance == null ? '' : focused ? String(e.balance) : fmt(e.balance);
+    if ((focused ? digits(input.value) : input.value) !== (focused ? digits(want) : want)) input.value = want;
+  }
+  refreshLive(s);
+}
+
+const pull = { timer: 0, running: false, again: false, pendingRender: false };
+
+function schedulePull(delay = 150) {
+  clearTimeout(pull.timer);
+  pull.timer = setTimeout(pullRemote, delay);
+}
+
+async function pullRemote() {
+  if (!S.data) return reload();
+  if (pull.running) { pull.again = true; return; }
+  pull.running = true;
   try {
+    const before = JSON.stringify(S.data);
+    const key = layoutKey();
     const r = await api('GET', '/state');
-    if (busy()) return;
-    if (JSON.stringify(r.state) !== JSON.stringify(S.data)) {
-      S.data = r.state;
-      render();
-    }
-  } catch { /* bỏ qua, lần sau thử lại */ }
+    applyState(r.state);
+    if (JSON.stringify(S.data) === before) return;
+    if (key && key === layoutKey()) patchSession();
+    else if (typing()) pull.pendingRender = true;
+    else render();
+  } catch { /* mất mạng: lần sau thử lại */ } finally {
+    pull.running = false;
+    if (pull.again) { pull.again = false; schedulePull(0); }
+  }
+}
+
+let events = null;
+function connectEvents() {
+  if (events || !window.EventSource) return;
+  events = new EventSource(`/api/events?client=${CLIENT_ID}`);
+  // hello: vừa kết nối (hoặc nối lại sau khi rớt mạng) nên có thể đã lỡ thay đổi: lấy lại một lần.
+  events.addEventListener('hello', () => schedulePull(0));
+  events.addEventListener('change', () => schedulePull());
+}
+function disconnectEvents() {
+  events?.close();
+  events = null;
 }
 
 /* ================================================================ render */
@@ -902,7 +988,7 @@ function changeVip(pid, delta) {
   if (!e || s.closed_at) return;
   e.vip = Math.max(1, Math.min(999, e.vip + delta));
   refreshLive(s);
-  queueSave(s.id);
+  queueSave(s.id, pid, 'vip');
 }
 
 async function removePlayer(pid) {
@@ -917,8 +1003,9 @@ async function removePlayer(pid) {
     if (!ok) return;
   }
   s.entries = s.entries.filter((x) => x.player_id !== pid);
+  save.dirty.delete(dirtyKey(s.id, pid));
   render();
-  queueSave(s.id);
+  await mutate('DELETE', `/sessions/${s.id}/entries/${pid}`);
 }
 
 function newSessionSheet() {
@@ -958,7 +1045,7 @@ function addPlayersSheet(sid) {
   const counts = playCounts();
   const selected = new Set();
   const { el, close } = openSheet(`<h3>Thêm người chơi</h3>
-    <p class="sheet-sub">Chọn người đã lưu, hoặc gõ tên mới rồi bấm “Tạo”.</p>
+    <p class="sheet-sub">${auth.get() ? 'Chọn người đã lưu, hoặc gõ tên mới rồi bấm “Tạo”.' : 'Chọn người đã lưu. Tạo tên mới cần mã PIN.'}</p>
     <input class="input" data-q placeholder="Tìm hoặc nhập tên mới" autocomplete="off" autocorrect="off" autocapitalize="words" enterkeyhint="done">
     <div class="chips" data-chips></div>
     <div class="btn-row"><button class="btn brass block" data-add disabled>Chọn người chơi</button></div>`);
@@ -981,7 +1068,9 @@ function addPlayersSheet(sid) {
     const already = S.data.players.filter((p) => inSession.has(p.id) && match(p)).sort(byFreq);
     let html = cands.map((p) =>
       `<button class="chip-btn ${selected.has(p.id) ? 'on' : ''}" data-pid="${p.id}">${avatar(p.name)}${esc(p.name)}</button>`).join('');
-    if (raw && !exact) html = `<button class="chip-btn new" data-new>${I.plus}Tạo “${esc(raw)}”</button>` + html;
+    if (raw && !exact) {
+      html = `<button class="chip-btn new" data-new>${auth.get() ? I.plus : I.lock}Tạo “${esc(raw)}”</button>` + html;
+    }
     if (already.length) {
       html += `<div class="chips-sep">Đã có trong buổi (${already.length})</div>` + already.map((p) =>
         `<button class="chip-btn in" disabled aria-label="${esc(p.name)}, đã có trong buổi">${avatar(p.name)}${esc(p.name)}${I.check}</button>`).join('');
@@ -994,6 +1083,8 @@ function addPlayersSheet(sid) {
 
   const create = async (raw) => {
     if (!raw) return;
+    // Tạo tên mới cần PIN (server cũng chặn): người không có PIN chỉ chọn tên đã có.
+    if (!(await ensureAuth('Nhập mã PIN để tạo tên người chơi mới.'))) return;
     try {
       await flushSave();
       const r = await api('POST', '/players', { name: raw });
@@ -1026,12 +1117,8 @@ function addPlayersSheet(sid) {
   addBtn.onclick = () => {
     const s = sessionById(sid);
     if (!s || !selected.size) return;
-    const have = new Set(s.entries.map((e) => e.player_id));
-    for (const pid of selected) if (!have.has(pid)) s.entries.push({ player_id: pid, vip: 1, balance: null });
     close();
-    render();
-    queueSave(sid);
-    flushSave().catch(() => {});
+    mutate('POST', `/sessions/${sid}/entries`, { player_ids: [...selected] });
   };
   draw();
 }
@@ -1078,7 +1165,7 @@ async function closeSession() {
   try {
     await flushSave();
     const r = await api('POST', `/sessions/${s.id}/close`, { force });
-    S.data = r.state;
+    applyState(r.state);
     go('session', s.id);
     if (!force) chipRain();
     toast(force ? 'Đã chốt buổi, phần lệch đã chia cho người dương' : 'Đã chốt buổi', 'ok');
@@ -1350,7 +1437,7 @@ async function shootEvidence(sid, pid) {
       if (err.status !== 401 || !(await ensureAuth('Phiên đã hết hạn, nhập lại mã PIN.'))) throw err;
       r = await send();
     }
-    S.data = r.state;
+    applyState(r.state);
     render();
     toast(`Đã lưu ảnh của ${pname(pid)}`, 'ok');
   } catch (err) {
@@ -1365,7 +1452,7 @@ const ACTIONS = {
   retry: () => { S.loadError = null; render(); reload(); },
   'retry-save': async () => {
     if (save.status !== 'error') return;
-    const needAuth = [...save.dirty].some((id) => sessionById(id)?.reopened);
+    const needAuth = [...save.dirty.values()].some((d) => sessionById(d.sid)?.reopened);
     if (needAuth && !(await ensureAuth('Nhập mã PIN để lưu thay đổi.'))) return;
     render();
     flushSave().catch(() => {});
@@ -1409,7 +1496,7 @@ document.addEventListener('input', (e) => {
   if (input.value !== d) input.value = d;
   entry.balance = d === '' ? null : Number(d);
   refreshLive(s);
-  queueSave(s.id);
+  queueSave(s.id, entry.player_id, 'balance');
 });
 
 // Chọn tuần bằng lịch: chọn một ngày bất kỳ thì xem tuần chứa ngày đó.
@@ -1434,6 +1521,11 @@ document.addEventListener('focusout', (e) => {
   if (!input.matches('[data-balance]')) return;
   const d = digits(input.value);
   input.value = d === '' ? '' : fmt(Number(d));
+  // Máy khác đã đổi bố cục buổi trong lúc đang gõ: vẽ lại khi không còn ô nào được chọn
+  // (Enter "Tiếp" chuyển sang ô kế tiếp thì vẫn chờ).
+  if (pull.pendingRender) setTimeout(() => {
+    if (pull.pendingRender && !typing()) { pull.pendingRender = false; render(); }
+  }, 0);
 });
 
 // Enter trên bàn phím số ("Tiếp") nhảy sang ô của người kế tiếp.
@@ -1458,11 +1550,18 @@ if (window.visualViewport) {
   vv.addEventListener('scroll', update);
 }
 
+// Ẩn app thì đóng luồng SSE (iOS cũng tự cắt), mở lại thì nối lại và lấy dữ liệu mới.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') flushSave().catch(() => {});
-  else quietReload();
+  if (document.visibilityState === 'hidden') {
+    flushSave().catch(() => {});
+    disconnectEvents();
+  } else {
+    connectEvents();
+    schedulePull(0);
+  }
 });
-setInterval(() => { if (document.visibilityState === 'visible') quietReload(); }, 20000);
+// Dự phòng khi proxy/mạng chặn SSE.
+setInterval(() => { if (document.visibilityState === 'visible') schedulePull(0); }, 60000);
 
 window.addEventListener('beforeunload', (e) => {
   if (save.dirty.size || save.busy) {
@@ -1474,3 +1573,4 @@ window.addEventListener('beforeunload', (e) => {
 render();
 reload();
 checkAuth();
+if (document.visibilityState === 'visible') connectEvents();

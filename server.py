@@ -12,11 +12,15 @@ xem docs/chip-model.md.
 Ảnh evidence lúc cashout (bấm avatar người chơi trong buổi đang mở) lưu ở /data/evidence, mỗi
 người một ảnh mỗi buổi (chụp lại thì thay ảnh cũ), một dòng trong bảng evidence.
 
+Đồng bộ nhiều máy: GET /api/events là luồng Server-Sent Events. Mỗi lần dữ liệu đổi, server gửi
+"event: change" (kèm số phiên bản); client tự GET /api/state rồi gộp vào phần đang gõ. Thay đổi do
+chính máy đó gây ra (header X-Client-Id trùng ?client= của luồng) thì không báo lại.
+
 Trang chỉ xem lại được KEEP_MONTHS tháng (minWeekStart trong app.js). Quá mốc đó thì server xoá
 buổi đã chốt (kèm số liệu từng người) và ảnh evidence (record lẫn file), lúc khởi động và mỗi 6 giờ.
 
 Ai có link là ghi được số của buổi đang chơi. Các thao tác sửa (đổi tên, đổi giá VIP,
-mở lại, xoá buổi, sửa người chơi) cần token: POST /api/auth/pin với mã PIN đúng thì nhận
+mở lại, xoá buổi, tạo/sửa người chơi) cần token: POST /api/auth/pin với mã PIN đúng thì nhận
 token (hết hạn sau TOKEN_TTL), gửi lại qua header "Authorization: Bearer <token>".
 Server chỉ lưu bản băm PBKDF2 của PIN và bản băm SHA-256 của token.
 
@@ -46,7 +50,7 @@ import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 DB_PATH = os.environ.get("CALC_DB", "/data/calculator.db")
 STATIC_DIR = Path(os.environ.get("CALC_STATIC", Path(__file__).with_name("static"))).resolve()
@@ -286,6 +290,42 @@ def require_open(row) -> None:
         raise ApiError(409, "Buổi đã chốt. Mở lại buổi trước khi sửa.", code="closed")
 
 
+# ---------------------------------------------------------------- báo thay đổi cho các máy đang mở (SSE)
+
+SSE_PING = 25      # giây; Cloudflare cắt kết nối im lặng quá 100 giây
+MAX_STREAMS = 64   # mỗi luồng giữ một thread
+
+
+class ChangeFeed:
+    """Số phiên bản dữ liệu tăng sau mỗi lần ghi; các luồng SSE chờ trên Condition."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.version = 0
+        self.log: list[tuple[int, str]] = []  # (version, client id gây ra thay đổi), giữ 200 mục cuối
+        self.streams = 0
+
+    def bump(self, origin: str = "") -> None:
+        with self.cond:
+            self.version += 1
+            self.log.append((self.version, origin))
+            del self.log[:-200]
+            self.cond.notify_all()
+
+    def origins_since(self, v: int) -> set | None:
+        """Các client gây ra thay đổi sau phiên bản v; None nếu log đã trôi mất (không biết)."""
+        got = [o for ver, o in self.log if ver > v]
+        return set(got) if len(got) == self.version - v else None
+
+
+FEED = ChangeFeed()
+CLIENT_ID_RX = re.compile(r"[A-Za-z0-9_-]{1,40}")
+
+
+def client_id(value) -> str:
+    return value if isinstance(value, str) and CLIENT_ID_RX.fullmatch(value) else ""
+
+
 # ---------------------------------------------------------------- mã PIN + token
 
 _pin_fail: dict[str, tuple[int, float]] = {}  # ip -> (số lần sai, khoá tới thời điểm)
@@ -505,6 +545,67 @@ def h_entries(con, body, sid):
     return {"ok": True}
 
 
+def get_entry(con, sid: int, pid: int):
+    row = con.execute("SELECT * FROM entries WHERE session_id = ? AND player_id = ?", (sid, pid)).fetchone()
+    if row is None:
+        raise ApiError(404, "Người chơi này không còn trong buổi", code="no_entry")
+    return row
+
+
+def h_entry_update(con, body, sid, pid):
+    """Sửa số VIP / số dư của một người. Chỉ đụng tới trường được gửi lên, nên hai máy sửa hai người
+    (hoặc hai trường) khác nhau cùng lúc không đè mất số của nhau."""
+    sid, pid = int(sid), int(pid)
+    sets, args = [], []
+    if "vip" in body:
+        sets.append("vip = ?")
+        args.append(as_int(body["vip"], 1, MAX_VIP, "Số VIP"))
+    if "balance" in body:
+        sets.append("balance = ?")
+        args.append(as_int(body["balance"], 0, MAX_MONEY, "Số dư cuối buổi", allow_none=True))
+    if not sets:
+        raise ApiError(400, "Không có gì để sửa")
+    with write_tx(con):
+        require_open(get_session(con, sid))
+        get_entry(con, sid, pid)
+        con.execute(f"UPDATE entries SET {', '.join(sets)} WHERE session_id = ? AND player_id = ?",
+                    (*args, sid, pid))
+    return {"ok": True}
+
+
+def h_entry_add(con, body, sid):
+    """Thêm người chơi vào cuối buổi (VIP 1, chưa có số dư). Ai đã có trong buổi thì bỏ qua."""
+    sid = int(sid)
+    ids = body.get("player_ids")
+    if not isinstance(ids, list) or not ids or len(ids) > MAX_ENTRIES:
+        raise ApiError(400, "Danh sách người chơi không hợp lệ")
+    ids = list(dict.fromkeys(as_int(i, 1, 2**62, "player_id") for i in ids))
+    with write_tx(con):
+        require_open(get_session(con, sid))
+        marks = ",".join("?" * len(ids))
+        found = con.execute(f"SELECT COUNT(*) FROM players WHERE id IN ({marks})", ids).fetchone()[0]
+        if found != len(ids):
+            raise ApiError(400, "Có người chơi không tồn tại")
+        have = {r["player_id"] for r in con.execute("SELECT player_id FROM entries WHERE session_id = ?", (sid,))}
+        new = [i for i in ids if i not in have]
+        if len(have) + len(new) > MAX_ENTRIES:
+            raise ApiError(400, f"Một buổi tối đa {MAX_ENTRIES} người")
+        pos = con.execute("SELECT COALESCE(MAX(pos), -1) + 1 FROM entries WHERE session_id = ?", (sid,)).fetchone()[0]
+        con.executemany(
+            "INSERT INTO entries(session_id, player_id, pos, vip, balance) VALUES(?, ?, ?, 1, NULL)",
+            [(sid, pid, pos + i) for i, pid in enumerate(new)],
+        )
+    return {"state": load_state(con)}
+
+
+def h_entry_delete(con, body, sid, pid):
+    sid, pid = int(sid), int(pid)
+    with write_tx(con):
+        require_open(get_session(con, sid))
+        con.execute("DELETE FROM entries WHERE session_id = ? AND player_id = ?", (sid, pid))
+    return {"state": load_state(con)}
+
+
 LECH_STEP = 5
 LECH_MIN_SHARE = 5  # người thắng ít nhất bị trừ tối đa 1/5 số thắng
 
@@ -712,6 +813,8 @@ def purge_old() -> tuple[int, int]:
                 except OSError:
                     pass
     remove_evidence_files(orphans)
+    if old_sessions or old:
+        FEED.bump()
     if old_sessions or old or orphans:
         print(f"Da xoa {len(old_sessions)} buoi va {len(old)} anh evidence qua han (truoc {cutoff}), "
               f"{len(orphans)} file mo coi", flush=True)
@@ -780,12 +883,17 @@ ROUTES = [
     ("GET",    r"/api/auth",                       h_auth_check,     "token"),
     ("POST",   r"/api/auth/logout",                h_auth_logout,    "token"),
     ("PUT",    r"/api/settings",                   h_settings,       "token"),
-    ("POST",   r"/api/players",                    h_player_create,  None),
+    # Tạo tên mới cần PIN: người không có PIN chỉ chọn được tên đã có, tránh tạo tên tràn lan.
+    ("POST",   r"/api/players",                    h_player_create,  "token"),
     ("PATCH",  r"/api/players/(\d+)",              h_player_update,  "token"),
     ("POST",   r"/api/sessions",                   h_session_create, None),
     ("PATCH",  r"/api/sessions/(\d+)",             h_session_update, "token"),
     ("DELETE", r"/api/sessions/(\d+)",             h_session_delete, "token"),
+    # PUT ghi đè cả danh sách: chỉ còn cho app bản cũ đang mở; app mới sửa từng người.
     ("PUT",    r"/api/sessions/(\d+)/entries",     h_entries,        "token_if_reopened"),
+    ("POST",   r"/api/sessions/(\d+)/entries",     h_entry_add,      "token_if_reopened"),
+    ("PATCH",  r"/api/sessions/(\d+)/entries/(\d+)", h_entry_update, "token_if_reopened"),
+    ("DELETE", r"/api/sessions/(\d+)/entries/(\d+)", h_entry_delete, "token_if_reopened"),
     ("POST",   r"/api/sessions/(\d+)/close",       h_session_close,  "token_if_reopened"),
     ("POST",   r"/api/sessions/(\d+)/reopen",      h_session_reopen, "token"),
     ("POST",   r"/api/samples",                    h_sample_upload,  "token"),
@@ -793,6 +901,7 @@ ROUTES = [
     ("DELETE", r"/api/evidence/(\d+)",              h_evidence_delete, "token"),
 ]
 PHOTO_ROUTES = (h_sample_upload, h_evidence_upload)  # nhận body lớn (ảnh base64)
+NO_CHANGE = (h_auth_pin, h_auth_logout, h_sample_upload)  # ghi nhưng không đổi dữ liệu trên trang
 ROUTES = [(m, re.compile(p + r"$"), h, guard) for m, p, h, guard in ROUTES]
 
 
@@ -875,6 +984,8 @@ class Handler(BaseHTTPRequestHandler):
                                  head_only=method == "HEAD")
             if method in ("GET", "HEAD") and (m := EVIDENCE_FILE_RX.match(path)):
                 return self.serve_evidence(m.group(1), head_only=method == "HEAD")
+            if path == "/api/events" and method == "GET":
+                return self.serve_events()
             if path.startswith("/api/"):
                 return self.handle_api(method, path)
             if method in ("GET", "HEAD"):
@@ -909,8 +1020,50 @@ class Handler(BaseHTTPRequestHandler):
                     result = handler(con, body, *match.groups())
                 finally:
                     con.close()
+                if method != "GET" and handler not in NO_CHANGE:
+                    FEED.bump(client_id(self.headers.get("X-Client-Id")))
                 return self.send_json(200, result)
         raise ApiError(404, "Không có API này")
+
+    def serve_events(self) -> None:
+        """Luồng SSE: "change" khi dữ liệu đổi, comment ping định kỳ để proxy không cắt kết nối."""
+        me = client_id(parse_qs(urlsplit(self.path).query).get("client", [""])[0])
+        with FEED.cond:
+            if FEED.streams >= MAX_STREAMS:
+                raise ApiError(503, "Quá nhiều máy đang kết nối")
+            FEED.streams += 1
+            last = FEED.version
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            # no-transform: proxy không nén/gom luồng; X-Accel-Buffering: không đệm.
+            self.send_header("Cache-Control", "no-store, no-transform")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            for k, v in SECURITY_HEADERS.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(f"retry: 3000\nevent: hello\ndata: {last}\n\n".encode())
+            self.wfile.flush()
+            while True:
+                with FEED.cond:
+                    FEED.cond.wait_for(lambda: FEED.version != last, timeout=SSE_PING)
+                    v, origins = FEED.version, FEED.origins_since(last)
+                if v == last:
+                    msg = ": ping\n\n"
+                elif me and origins == {me}:
+                    last = v  # chỉ là thay đổi của chính máy này
+                    continue
+                else:
+                    msg, last = f"event: change\ndata: {v}\n\n", v
+                self.wfile.write(msg.encode())
+                self.wfile.flush()
+        except OSError:
+            pass  # máy kia đóng trang / mất mạng
+        finally:
+            with FEED.cond:
+                FEED.streams -= 1
 
     def serve_evidence(self, name: str, head_only: bool) -> None:
         # Tên file ngẫu nhiên 128 bit, chỉ có trong /api/state: ai xem được buổi thì xem được ảnh.
