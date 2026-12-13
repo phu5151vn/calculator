@@ -56,6 +56,17 @@ function chipColor(name) {
 }
 const avatar = (name, cls = '') =>
   `<div class="avatar ${cls}" style="--c:${chipColor(name)}">${esc([...name.trim()][0] || '?')}</div>`;
+const evidenceUrl = (ev) => `/api/evidence/${encodeURIComponent(ev.file)}`;
+/** Avatar trong buổi: có ảnh evidence thì ảnh hiện mờ trong avatar, bấm để xem hoặc chụp lại. */
+function evAvatar(s, pid, name, cls = '') {
+  const ev = evidenceOf(s, pid);
+  const canShoot = canEditSession(s);
+  if (!ev && !canShoot) return avatar(name, cls);
+  const label = ev ? `Xem ảnh cashout của ${esc(name)}` : `Chụp ảnh cashout của ${esc(name)}`;
+  return `<button class="avatar-btn ${ev ? 'has-photo' : ''}" data-action="evidence" data-pid="${pid}" aria-label="${label}">
+    ${ev ? `<div class="avatar ${cls} photo" style="--c:${chipColor(name)}"><img alt="" loading="lazy" src="${evidenceUrl(ev)}"><span>${esc([...name.trim()][0] || '?')}</span></div>` : avatar(name, cls)}
+    ${ev ? '' : `<span class="cam">${I.camera}</span>`}</button>`;
+}
 
 /* ================================================================ state */
 
@@ -502,7 +513,7 @@ function playerCard(r, s) {
   const has = r.balance != null;
   return `<article class="pcard" data-pid="${r.player_id}">
     <div class="pcard-top">
-      ${avatar(r.name)}
+      ${evAvatar(s, r.player_id, r.name)}
       <div class="pname"><b>${esc(r.name)}</b><small class="num" data-cost>${costText(r.vip, s.unit)}</small></div>
       <div class="net num ${has ? tone(r.net) : ''}" data-net>${has ? signed(r.net) : '—'}</div>
     </div>
@@ -555,7 +566,7 @@ function viewSession() {
       <div class="lock-note">${I.lock}<span>Buổi đã chốt và được mở lại để sửa. Nhập mã PIN để sửa số hoặc chốt lại.</span></div>
       <h2 class="group-title">Người chơi <small>${c.n} người</small></h2>
       <div class="rows">${c.rows.map((r) => `<div class="row">
-        ${avatar(r.name, 'sm')}
+        ${evAvatar(s, r.player_id, r.name, 'sm')}
         <div class="pname"><b>${esc(r.name)}</b><small class="num">${r.vip} VIP, dư cuối ${r.balance != null ? fmt(r.balance) : '—'}</small></div>
         <span class="amount num ${r.net != null ? tone(r.net) : ''}">${r.net != null ? signed(r.net) : '—'}</span></div>`).join('')}</div>
       <div class="btn-row"><button class="btn brass" data-action="unlock">${I.lock}Nhập mã PIN để sửa</button></div>`);
@@ -566,7 +577,7 @@ function viewSession() {
     return screen(`${head}${heroHtml(c)}
       <h2 class="group-title">Kết quả <small>${c.n} người</small></h2>
       <div class="rows">${rows.map((r, i) => `<div class="row">
-        <span class="rank">${i + 1}</span>${avatar(r.name, 'sm')}
+        <span class="rank">${i + 1}</span>${evAvatar(s, r.player_id, r.name, 'sm')}
         <div class="pname"><b>${esc(r.name)}</b><small class="num">${r.vip} VIP, dư cuối ${fmt(r.balance)}${r.adjust ? `, ${adjustText(r.adjust)}` : ''}</small></div>
         <span class="amount num ${tone(r.net)}">${signed(r.net)}</span></div>`).join('')}</div>
       <div class="btn-row">
@@ -1184,10 +1195,10 @@ async function playerMenu(pid) {
 /* ================================================================ đếm chip từ ảnh */
 
 // Ô chọn ảnh dùng chung. Phải gọi click() ngay trong cú chạm thì iOS mới mở được.
-// Không đặt thuộc tính capture: thiếu nó thì điện thoại hỏi "Chụp ảnh" hay "Thư viện ảnh",
-// có nó thì iOS chỉ mở thẳng camera.
+// Thuộc tính capture: thiếu nó thì điện thoại hỏi "Chụp ảnh" hay "Thư viện ảnh", có nó thì iOS
+// mở thẳng camera. Ảnh chip mẫu chọn từ thư viện; ảnh evidence (camera: true) phải chụp mới.
 let photoInput = null;
-function pickPhoto({ multiple = false } = {}) {
+function pickPhoto({ multiple = false, camera = false } = {}) {
   if (!photoInput) {
     photoInput = document.createElement('input');
     photoInput.type = 'file';
@@ -1198,6 +1209,9 @@ function pickPhoto({ multiple = false } = {}) {
   const input = photoInput;
   input.value = '';
   input.multiple = multiple;
+  // Ảnh evidence phải là ảnh chụp ngay lúc cashout: mở thẳng camera, không cho chọn từ thư viện.
+  if (camera) input.setAttribute('capture', 'environment');
+  else input.removeAttribute('capture');
   return new Promise((resolve) => {
     const done = (files) => {
       input.onchange = input.oncancel = null;
@@ -1292,6 +1306,57 @@ function sampleCountsSheet(url, i, n) {
 
 const chipTotal = (counts) => S.data.settings.chips.reduce((t, c) => t + c.value * (counts[c.value] || 0), 0);
 
+/* ================================================================ ảnh evidence lúc cashout */
+
+/** Mỗi người một ảnh mỗi buổi (chụp lại thì thay); server xoá ảnh quá 2 tháng. */
+const evidenceOf = (s, pid) => (s?.evidence || []).filter((e) => e.player_id === pid).at(-1) || null;
+/** Buổi đang mở, và nếu là buổi mở lại để sửa thì phải có phiên PIN (server cũng kiểm). */
+const canEditSession = (s) => !!s && !s.closed_at && (!s.reopened || !!auth.get());
+
+function evidenceTap(pid) {
+  const s = currentSession();
+  if (!s || pid == null) return;
+  const ev = evidenceOf(s, pid);
+  if (!ev) { if (canEditSession(s)) shootEvidence(s.id, pid); return; } // click() ngay trong cú chạm
+  const name = pname(pid);
+  const when = new Date(ev.created_at);
+  const { el, close } = openSheet(`<h3>Ảnh cashout: ${esc(name)}</h3>
+    <p class="sheet-sub">Chụp lúc ${hm(when)}, ${dm(when)}/${when.getFullYear()}. Ảnh tự xoá sau 2 tháng.</p>
+    <a class="evidence-photo" href="${evidenceUrl(ev)}" target="_blank" rel="noopener"><img alt="Ảnh cashout của ${esc(name)}" src="${evidenceUrl(ev)}"></a>
+    <div class="actions">
+      ${canEditSession(s) ? `<button class="action brass" data-a="retake">${I.camera}Chụp lại</button>` : ''}
+      <button class="action cancel" data-a="close">Đóng</button></div>`);
+  el.addEventListener('click', (e) => {
+    const a = e.target.closest('[data-a]')?.dataset.a;
+    if (!a) return;
+    close();
+    if (a === 'retake') shootEvidence(s.id, pid);
+  });
+}
+
+async function shootEvidence(sid, pid) {
+  const file = await pickPhoto({ camera: true }); // gọi click() đồng bộ, trước await đầu tiên
+  if (!file) return;
+  let image;
+  try { image = (await shrinkPhoto(file, 1600, 0.85)).split(',')[1]; } catch { toast('Không đọc được ảnh', 'err'); return; }
+  toast('Đang lưu ảnh…');
+  const send = () => api('POST', `/sessions/${sid}/players/${pid}/evidence`, { image }, { keepalive: false });
+  try {
+    await flushSave(); // người chơi vừa thêm phải có trên server trước khi gắn ảnh
+    let r;
+    try {
+      r = await send();
+    } catch (err) {
+      if (err.status !== 401 || !(await ensureAuth('Phiên đã hết hạn, nhập lại mã PIN.'))) throw err;
+      r = await send();
+    }
+    S.data = r.state;
+    render();
+    toast(`Đã lưu ảnh của ${pname(pid)}`, 'ok');
+  } catch (err) {
+    toast(err.message || 'Chưa lưu được ảnh', 'err');
+  }
+}
 
 /* ================================================================ events */
 
@@ -1315,6 +1380,7 @@ const ACTIONS = {
   'vip-inc': (b, pid) => changeVip(pid, +1),
   'vip-dec': (b, pid) => changeVip(pid, -1),
   'remove-player': (b, pid) => removePlayer(pid),
+  evidence: (b) => evidenceTap(+b.dataset.pid),
   'close-session': () => closeSession(),
   share: () => { const s = currentSession(); if (s) share(s); },
   reopen: () => { const s = currentSession(); if (s) reopen(s); },

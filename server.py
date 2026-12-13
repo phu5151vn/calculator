@@ -9,6 +9,12 @@ không có dependency nào phải theo dõi bản vá.
 Ảnh chip mẫu (POST /api/samples, cần token) lưu ở /data/samples để làm model đếm chip riêng:
 xem docs/chip-model.md.
 
+Ảnh evidence lúc cashout (bấm avatar người chơi trong buổi đang mở) lưu ở /data/evidence, mỗi
+người một ảnh mỗi buổi (chụp lại thì thay ảnh cũ), một dòng trong bảng evidence.
+
+Trang chỉ xem lại được KEEP_MONTHS tháng (minWeekStart trong app.js). Quá mốc đó thì server xoá
+buổi đã chốt (kèm số liệu từng người) và ảnh evidence (record lẫn file), lúc khởi động và mỗi 6 giờ.
+
 Ai có link là ghi được số của buổi đang chơi. Các thao tác sửa (đổi tên, đổi giá VIP,
 mở lại, xoá buổi, sửa người chơi) cần token: POST /api/auth/pin với mã PIN đúng thì nhận
 token (hết hạn sau TOKEN_TTL), gửi lại qua header "Authorization: Bearer <token>".
@@ -37,7 +43,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -58,7 +64,7 @@ PIN_MAX_FAIL = 5          # sai quá số lần này thì khoá IP đó
 PIN_LOCK_SECONDS = 300
 TOKEN_TTL = 12 * 3600     # giây
 
-MAX_PHOTO_BODY = 4 * 1024 * 1024  # ảnh chip mẫu
+MAX_PHOTO_BODY = 4 * 1024 * 1024  # ảnh chip mẫu, ảnh evidence
 # Bộ chip đang dùng: Tournament Poker (1996V), clay lõi thép, mặt chip in số mệnh giá.
 # "color" hiện trong app, "hex" là màu chấm tròn, "look" là mô tả viền chip (tiếng Anh).
 CHIPS = [
@@ -128,6 +134,15 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS entries_player ON entries(player_id);
+CREATE TABLE IF NOT EXISTS evidence (
+    id         INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    player_id  INTEGER NOT NULL REFERENCES players(id),
+    file       TEXT NOT NULL UNIQUE,      -- tên file trong EVIDENCE_DIR, ngẫu nhiên, khó đoán
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS evidence_session ON evidence(session_id);
+CREATE INDEX IF NOT EXISTS evidence_created ON evidence(created_at);
 CREATE TABLE IF NOT EXISTS auth_tokens (
     token_hash TEXT PRIMARY KEY,          -- sha256 của token; token gốc chỉ client giữ
     created_at TEXT NOT NULL,
@@ -198,7 +213,7 @@ def init_db() -> None:
         cols = {r["name"] for r in con.execute("PRAGMA table_info(sessions)")}
         if "reopened" not in cols:
             con.execute("ALTER TABLE sessions ADD COLUMN reopened INTEGER NOT NULL DEFAULT 0")
-        con.execute("PRAGMA user_version = 3")
+        con.execute("PRAGMA user_version = 4")
     finally:
         con.close()
 
@@ -237,7 +252,7 @@ def load_state(con) -> dict:
         s = {
             "id": r["id"], "name": r["name"], "unit": r["unit"],
             "created_at": r["created_at"], "closed_at": r["closed_at"], "reopened": bool(r["reopened"]),
-            "entries": [],
+            "entries": [], "evidence": [],
         }
         sessions.append(s)
         by_id[s["id"]] = s
@@ -246,6 +261,12 @@ def load_state(con) -> dict:
         if s is not None:
             s["entries"].append({
                 "player_id": r["player_id"], "vip": r["vip"], "balance": r["balance"], "adjust": r["adjust"],
+            })
+    for r in con.execute("SELECT * FROM evidence ORDER BY session_id, id"):
+        s = by_id.get(r["session_id"])
+        if s is not None:
+            s["evidence"].append({
+                "id": r["id"], "player_id": r["player_id"], "file": r["file"], "created_at": r["created_at"],
             })
     return {
         "settings": {"unit": get_unit(con), "chips": CHIPS},
@@ -448,7 +469,9 @@ def h_session_delete(con, body, sid):
     sid = int(sid)
     with write_tx(con):
         get_session(con, sid)
-        con.execute("DELETE FROM sessions WHERE id = ?", (sid,))
+        files = [r["file"] for r in con.execute("SELECT file FROM evidence WHERE session_id = ?", (sid,))]
+        con.execute("DELETE FROM sessions WHERE id = ?", (sid,))  # evidence xoá theo ON DELETE CASCADE
+    remove_evidence_files(files)
     return {"state": load_state(con)}
 
 
@@ -599,12 +622,7 @@ MAX_SAMPLES = 2000
 
 def h_sample_upload(con, body):
     """Lưu ảnh chip mẫu (JPEG) vào SAMPLES_DIR để xem lại / huấn luyện model đếm chip."""
-    try:
-        data = base64.b64decode(body.get("image") or "", validate=True)
-    except (ValueError, TypeError):
-        raise ApiError(400, "Ảnh không hợp lệ")
-    if not data.startswith(b"\xff\xd8"):
-        raise ApiError(400, "Chỉ nhận ảnh JPEG")
+    data = decode_jpeg(body)
     SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
     if sum(1 for _ in SAMPLES_DIR.glob("*.jpg")) >= MAX_SAMPLES:
         raise ApiError(507, "Thư mục ảnh mẫu đã đầy")
@@ -621,6 +639,133 @@ def h_sample_upload(con, body):
         # Số chip thật của ảnh: dùng để huấn luyện và đo độ chính xác của bộ đếm.
         (SAMPLES_DIR / f"{stem}.json").write_text(json.dumps({"counts": counts}, ensure_ascii=False))
     return {"ok": True, "name": f"{stem}.jpg"}
+
+
+# ---------------------------------------------------------------- ảnh evidence lúc cashout
+
+EVIDENCE_DIR = Path(os.environ.get("CALC_EVIDENCE", Path(DB_PATH).parent / "evidence"))
+KEEP_MONTHS = 2                 # bằng khoảng xem lại được trên trang (minWeekStart trong app.js)
+PURGE_EVERY = 6 * 3600          # giây
+EVIDENCE_FILE_RX = re.compile(r"/api/evidence/([0-9]{8}-[0-9a-f]{32}\.jpg)$")
+
+
+def decode_jpeg(body) -> bytes:
+    try:
+        data = base64.b64decode(body.get("image") or "", validate=True)
+    except (ValueError, TypeError):
+        raise ApiError(400, "Ảnh không hợp lệ")
+    if not data.startswith(b"\xff\xd8"):
+        raise ApiError(400, "Chỉ nhận ảnh JPEG")
+    return data
+
+
+def remove_evidence_files(files) -> None:
+    for name in files:
+        try:
+            (EVIDENCE_DIR / name).unlink(missing_ok=True)
+        except OSError as e:
+            sys.stderr.write(f"LOI xoa anh evidence {name}: {e!r}\n")
+
+
+def keep_cutoff(today: date | None = None) -> str:
+    """Mốc ISO (UTC): buổi/ảnh tạo trước mốc này đã nằm ngoài khoảng xem lại được trên trang.
+
+    Trang cho xem từ thứ hai của tuần chứa ngày cách đây KEEP_MONTHS tháng. Trừ thêm 1 ngày
+    cho chênh múi giờ giữa server (UTC) và điện thoại (UTC+7): thà giữ dư một ngày còn hơn xoá sớm.
+    """
+    d = today or datetime.now(timezone.utc).date()
+    y, m = divmod(d.year * 12 + d.month - 1 - KEEP_MONTHS, 12)
+    m += 1
+    last = (date(y + m // 12, m % 12 + 1, 1) - timedelta(days=1)).day
+    d = date(y, m, min(d.day, last))
+    monday = d - timedelta(days=d.weekday())
+    return f"{monday - timedelta(days=1)}T00:00:00Z"
+
+
+def purge_old() -> tuple[int, int]:
+    """Xoá buổi đã chốt quá hạn (entries + evidence theo ON DELETE CASCADE), ảnh evidence quá hạn
+    và file ảnh mồ côi (không còn record). Buổi chưa chốt thì giữ dù cũ. Trả về (số buổi, số ảnh)."""
+    con = connect()
+    try:
+        with write_tx(con):
+            cutoff = keep_cutoff()
+            old_sessions = [r["id"] for r in con.execute(
+                "SELECT id FROM sessions WHERE closed_at IS NOT NULL AND created_at < ?", (cutoff,))]
+            old = [r["file"] for r in con.execute(
+                "SELECT file FROM evidence WHERE created_at < ? OR session_id IN "
+                "(SELECT id FROM sessions WHERE closed_at IS NOT NULL AND created_at < ?)", (cutoff, cutoff))]
+            con.execute("DELETE FROM evidence WHERE created_at < ?", (cutoff,))
+            con.execute("DELETE FROM sessions WHERE closed_at IS NOT NULL AND created_at < ?", (cutoff,))
+        known = {r["file"] for r in con.execute("SELECT file FROM evidence")}
+    finally:
+        con.close()
+    remove_evidence_files(old)
+    # File không có record (buổi bị xoá khi đang ghi, lỗi giữa chừng...): xoá nếu đã cũ hơn 1 ngày.
+    orphans = []
+    if EVIDENCE_DIR.is_dir():
+        stale = time.time() - 86400
+        for f in EVIDENCE_DIR.iterdir():
+            if f.is_file() and f.name not in known:
+                try:
+                    if f.stat().st_mtime < stale:
+                        orphans.append(f.name)
+                except OSError:
+                    pass
+    remove_evidence_files(orphans)
+    if old_sessions or old or orphans:
+        print(f"Da xoa {len(old_sessions)} buoi va {len(old)} anh evidence qua han (truoc {cutoff}), "
+              f"{len(orphans)} file mo coi", flush=True)
+    return len(old_sessions), len(old) + len(orphans)
+
+
+def purge_loop() -> None:
+    while True:
+        try:
+            purge_old()
+        except Exception as e:  # noqa: BLE001 — lần sau thử lại
+            sys.stderr.write(f"LOI don du lieu cu: {e!r}\n")
+        time.sleep(PURGE_EVERY)
+
+
+def h_evidence_upload(con, body, sid, pid):
+    """Lưu ảnh evidence lúc cashout của một người chơi trong buổi đang mở.
+
+    Mỗi người một ảnh mỗi buổi: chụp lại thì ảnh mới thay ảnh cũ (xoá cả record lẫn file cũ).
+    """
+    sid, pid = int(sid), int(pid)
+    data = decode_jpeg(body)
+    name = f"{datetime.now(timezone.utc):%Y%m%d}-{secrets.token_hex(16)}.jpg"
+    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = EVIDENCE_DIR / f".{name}.tmp"
+    tmp.write_bytes(data)
+    try:
+        with write_tx(con):
+            require_open(get_session(con, sid))
+            if con.execute("SELECT 1 FROM entries WHERE session_id = ? AND player_id = ?",
+                           (sid, pid)).fetchone() is None:
+                raise ApiError(404, "Người chơi không có trong buổi này")
+            old = [r["file"] for r in con.execute(
+                "SELECT file FROM evidence WHERE session_id = ? AND player_id = ?", (sid, pid))]
+            con.execute("DELETE FROM evidence WHERE session_id = ? AND player_id = ?", (sid, pid))
+            con.execute(
+                "INSERT INTO evidence(session_id, player_id, file, created_at) VALUES(?, ?, ?, ?)",
+                (sid, pid, name, now_iso()),
+            )
+            tmp.replace(EVIDENCE_DIR / name)
+    finally:
+        tmp.unlink(missing_ok=True)
+    remove_evidence_files(old)
+    return {"state": load_state(con)}
+
+
+def h_evidence_delete(con, body, eid):
+    with write_tx(con):
+        row = con.execute("SELECT file FROM evidence WHERE id = ?", (int(eid),)).fetchone()
+        if row is None:
+            raise ApiError(404, "Không tìm thấy ảnh")
+        con.execute("DELETE FROM evidence WHERE id = ?", (int(eid),))
+    remove_evidence_files([row["file"]])
+    return {"state": load_state(con)}
 
 
 # Guard của từng route, kiểm ở server (không tin gì từ giao diện):
@@ -644,7 +789,10 @@ ROUTES = [
     ("POST",   r"/api/sessions/(\d+)/close",       h_session_close,  "token_if_reopened"),
     ("POST",   r"/api/sessions/(\d+)/reopen",      h_session_reopen, "token"),
     ("POST",   r"/api/samples",                    h_sample_upload,  "token"),
+    ("POST",   r"/api/sessions/(\d+)/players/(\d+)/evidence", h_evidence_upload, "token_if_reopened"),
+    ("DELETE", r"/api/evidence/(\d+)",              h_evidence_delete, "token"),
 ]
+PHOTO_ROUTES = (h_sample_upload, h_evidence_upload)  # nhận body lớn (ảnh base64)
 ROUTES = [(m, re.compile(p + r"$"), h, guard) for m, p, h, guard in ROUTES]
 
 
@@ -725,6 +873,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/healthz":
                 return self.send(200, b"ok\n", "text/plain", {"Cache-Control": "no-store"},
                                  head_only=method == "HEAD")
+            if method in ("GET", "HEAD") and (m := EVIDENCE_FILE_RX.match(path)):
+                return self.serve_evidence(m.group(1), head_only=method == "HEAD")
             if path.startswith("/api/"):
                 return self.handle_api(method, path)
             if method in ("GET", "HEAD"):
@@ -740,7 +890,7 @@ class Handler(BaseHTTPRequestHandler):
         for m, rx, handler, guard in ROUTES:
             match = rx.match(path)
             if match and m == method:
-                big = guard == "token" and handler is h_sample_upload
+                big = handler in PHOTO_ROUTES
                 body = self.read_json(MAX_PHOTO_BODY if big else MAX_BODY) if method != "GET" else {}
                 con = connect()
                 try:
@@ -761,6 +911,15 @@ class Handler(BaseHTTPRequestHandler):
                     con.close()
                 return self.send_json(200, result)
         raise ApiError(404, "Không có API này")
+
+    def serve_evidence(self, name: str, head_only: bool) -> None:
+        # Tên file ngẫu nhiên 128 bit, chỉ có trong /api/state: ai xem được buổi thì xem được ảnh.
+        target = EVIDENCE_DIR / name
+        if not target.is_file():
+            return self.send(404, b"Not found\n", "text/plain; charset=utf-8")
+        # Tên file không bao giờ đổi nội dung: cache lâu, nhưng chỉ ở máy người xem (private).
+        self.send(200, target.read_bytes(), "image/jpeg",
+                  {"Cache-Control": "private, max-age=604800, immutable"}, head_only=head_only)
 
     def serve_static(self, path: str, head_only: bool) -> None:
         rel = "index.html" if path in ("", "/") else path.lstrip("/")
@@ -830,6 +989,7 @@ def main() -> None:
     if not (STATIC_DIR / "index.html").is_file():
         sys.exit(f"Không thấy {STATIC_DIR / 'index.html'}")
     init_db()
+    threading.Thread(target=purge_loop, name="purge-old", daemon=True).start()
     # Python chạy làm PID 1 trong container: kernel bỏ qua SIGTERM nếu không có handler,
     # khiến `docker stop` phải chờ 10 giây rồi SIGKILL.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))

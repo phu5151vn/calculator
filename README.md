@@ -19,6 +19,25 @@ Server chỉ lưu bản băm của PIN và của token; sai PIN 5 lần liên ti
 printf '%s' "$PIN" | docker exec -i calculator python /app/server.py set-pin
 ```
 
+## Ảnh cashout (evidence)
+
+Trong buổi đang mở, bấm avatar người chơi để mở camera chụp ảnh lúc cashout. Chụp xong ảnh hiện
+mờ trong avatar; bấm lại avatar để xem ảnh hoặc chụp lại (ảnh mới thay ảnh cũ, mỗi người một ảnh
+mỗi buổi). Buổi đã chốt vẫn xem được ảnh nhưng không chụp lại được.
+
+Ảnh lưu ở `/data/evidence` (host: `/opt/calculator/data/evidence`), record ở bảng `evidence`.
+
+## Tự xoá dữ liệu cũ hơn 2 tháng
+
+Trang chỉ xem lại được 2 tháng. Mốc là thứ hai của tuần chứa ngày cách đây 2 tháng, trừ thêm
+1 ngày dự phòng múi giờ. Lúc khởi động và mỗi 6 giờ, server xoá:
+
+- các buổi **đã chốt** tạo trước mốc đó, kèm số liệu từng người trong buổi;
+- record `evidence` và file ảnh của các buổi đó, cùng mọi ảnh evidence chụp trước mốc.
+
+Buổi chưa chốt thì giữ lại dù cũ. Người chơi đã lưu không bị xoá. Xoá buổi bằng tay cũng xoá
+luôn ảnh của buổi đó. Không lấy lại được dữ liệu đã xoá, trừ khi có bản backup.
+
 ## Ảnh chip mẫu (chuẩn bị model đếm chip)
 
 Tab Người chơi → "Gửi ảnh chip mẫu" (cần mã PIN): chọn nhiều ảnh, nhập số chip thật từng màu cho
