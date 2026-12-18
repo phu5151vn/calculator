@@ -463,6 +463,17 @@ html.kb-open .sheet-body { padding-bottom: 14px; }
 .summary-box div span:first-child { color: var(--ivory-dim); font-family: var(--text); }
 .summary-box b { font-weight: 700; }
 
+.split-list { display: grid; gap: 8px; }
+.split-row { display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 14px; border-radius: 15px; background: var(--felt-raise); }
+.split-name { flex: 1; min-width: 0; }
+.split-name b { display: block; font-weight: 600; font-size: 15.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.split-name small { display: block; font-size: 13px; }
+.split-verb { flex: none; font-size: 13.5px; color: var(--ivory-dim); }
+.split-row .input { flex: none; width: 110px; height: 46px; text-align: right; }
+.split-foot { display: flex; justify-content: space-between; gap: 12px; margin: 12px 4px 4px; font-size: 14.5px; color: var(--ivory-dim); }
+.split-foot svg { width: 16px; height: 16px; vertical-align: -3px; margin-right: 4px; color: var(--pos); }
+.action:disabled { opacity: 0.45; }
+
 /* ---------------------------------------------------------------- ảnh chip mẫu */
 
 .scan-photo { position: relative; margin-top: 8px; border-radius: 16px; overflow: hidden; background: var(--felt-deep); min-height: 120px; }
@@ -518,3 +529,7 @@ html.kb-open .sheet-body { padding-bottom: 14px; }
 
 /* Chưa nhập đủ hoặc còn lệch: nút chốt vẫn bấm được (để báo lý do) nhưng nhạt đi. */
 .btn.brass.waiting { background: var(--felt-high); color: var(--brass); box-shadow: inset 0 0 0 1.5px rgba(217, 168, 78, 0.45); }
+
+/* ---------------------------------------------------------------- chuyển số dư trong tuần */
+
+.chip-btn small { font-size: 13px; font-weight: 700; }

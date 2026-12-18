@@ -155,7 +155,7 @@ function splitDiff(rows, diff) {
     }
     if (!given) break;
   }
-  return winners.map((r, i) => ({ name: r.name, amt: sign * alloc[i] * 5 })).filter((x) => x.amt);
+  return winners.map((r, i) => ({ player_id: r.player_id, name: r.name, amt: sign * alloc[i] * 5 })).filter((x) => x.amt);
 }
 
 /** Ghi chú phần lệch của một người: "trừ lệch 5" / "cộng lệch 5". */
@@ -209,8 +209,12 @@ function weekLabel(w) {
   return { title: `Tuần ${range}`, sub: year };
 }
 
-/** Tổng của các buổi ĐÃ CHỐT trong tuần, và tổng theo từng người. */
-function weekTotals(sessions) {
+/** Các lần chuyển số dư của một tuần (key = ymd thứ hai). */
+const weekTransfers = (key) => (S.data.transfers || []).filter((t) => t.week === key);
+
+/** Tổng của các buổi ĐÃ CHỐT trong tuần, và tổng theo từng người.
+ *  Mỗi người: base = tổng các buổi, moved = nhận − chuyển đi, net = base + moved. */
+function weekTotals(sessions, transfers = []) {
   let pos = 0, neg = 0, count = 0;
   const per = new Map();
   for (const s of sessions) {
@@ -221,13 +225,21 @@ function weekTotals(sessions) {
     neg += c.neg;
     for (const r of c.rows) {
       if (r.net == null) continue;
-      const p = per.get(r.player_id) || { name: r.name, net: 0, count: 0 };
-      p.net += r.net;
+      const p = per.get(r.player_id) || { id: r.player_id, name: r.name, base: 0, moved: 0, count: 0 };
+      p.base += r.net;
       p.count++;
       per.set(r.player_id, p);
     }
   }
-  return { pos, neg, diff: pos + neg, count, players: [...per.values()].sort((a, b) => b.net - a.net) };
+  for (const t of transfers) {
+    for (const [pid, d] of [[t.from, -t.amount], [t.to, t.amount]]) {
+      const p = per.get(pid) || { id: pid, name: pname(pid), base: 0, moved: 0, count: 0 };
+      p.moved += d;
+      per.set(pid, p);
+    }
+  }
+  const players = [...per.values()].map((p) => ({ ...p, net: p.base + p.moved })).sort((a, b) => b.net - a.net);
+  return { pos, neg, diff: pos + neg, count, players };
 }
 
 function playCounts() {
@@ -747,7 +759,9 @@ function viewWeeks() {
       <input type="date" data-week-date min="${ymd(min)}" max="${ymd(new Date())}" value="${key}" aria-label="Chọn một ngày trong tuần cần xem"></label>
   </nav>`;
 
-  const t = weekTotals(w.sessions);
+  const transfers = weekTransfers(key);
+  const t = weekTotals(w.sessions, transfers);
+  const canMove = t.players.some((p) => p.net > 0) && t.players.some((p) => p.net < 0);
   const open = w.sessions.length - t.count;
   const label = weekLabel(w);
   const closed = w.sessions.filter((x) => x.closed_at);
@@ -763,8 +777,17 @@ function viewWeeks() {
     ${t.players.length ? `<h2 class="group-title">Theo người chơi <small>${t.players.length} người</small></h2>
       <div class="rows">${t.players.map((p, i) => `<div class="row">
         <span class="rank">${i + 1}</span>${avatar(p.name, 'sm')}
-        <div class="pname"><b>${esc(p.name)}</b><small>${p.count} buổi</small></div>
+        <div class="pname"><b>${esc(p.name)}</b><small>${p.count} buổi${p.moved
+          ? `<span class="num">, gốc ${signed(p.base)}, ${p.moved < 0 ? 'chuyển đi' : 'nhận'} ${fmt(p.moved)}</span>` : ''}</small></div>
         <span class="amount num ${tone(p.net)}">${signed(p.net)}</span></div>`).join('')}</div>` : ''}
+    ${t.players.length ? `<h2 class="group-title">Chuyển số dư <small>${transfers.length ? `${transfers.length} lần` : 'thắng → thua'}</small></h2>
+      ${transfers.length ? `<div class="rows">${transfers.map((x) => `<div class="row">
+        ${avatar(pname(x.from), 'sm')}
+        <div class="pname"><b>${esc(pname(x.from))} → ${esc(pname(x.to))}</b><small>${dm(new Date(x.created_at))}</small></div>
+        <span class="amount num">${fmt(x.amount)}</span>
+        <button class="icon-btn ghost" data-action="transfer-del" data-id="${x.id}" aria-label="Xoá lần chuyển này">${I.x}</button></div>`).join('')}</div>` : ''}
+      ${canMove ? `<button class="add-btn" data-action="transfer-new">${I.plus}Chuyển số dư người thắng cho người thua</button>`
+        : transfers.length ? '' : '<p class="note">Cần có cả người thắng và người thua trong tuần.</p>'}` : ''}
     ${closed.length ? `<h2 class="group-title">Các buổi đã chốt <small>${closed.length} buổi</small></h2>
       <div class="rows">${closed.map(sessionRow).join('')}</div>` : ''}`);
 }
@@ -1123,6 +1146,126 @@ function addPlayersSheet(sid) {
   draw();
 }
 
+/** Chuyển số dư trong tuần: chọn người thắng, người thua, số tiền (mặc định là số nhỏ hơn giữa
+ *  phần thắng còn lại và phần thua còn lại). Không cho chuyển quá hai mức đó. */
+async function transferSheet(key) {
+  if (!key || !(await ensureAuth('Cần mã PIN để chuyển số dư.'))) return;
+  const sessions = S.data.sessions.filter((x) => ymd(weekStart(new Date(x.created_at))) === key);
+  const t = weekTotals(sessions, weekTransfers(key));
+  const winners = t.players.filter((p) => p.net > 0);
+  const losers = t.players.filter((p) => p.net < 0).sort((a, b) => a.net - b.net);
+  if (!winners.length || !losers.length) return toast('Cần có cả người thắng và người thua', 'err');
+  let from = winners[0].id, to = losers[0].id, touched = false;
+  const byId = new Map(t.players.map((p) => [p.id, p]));
+  const max = () => Math.min(byId.get(from).net, -byId.get(to).net);
+  const chip = (p, sel, side) => `<button type="button" class="chip-btn ${p.id === sel ? 'on' : ''}" data-${side}="${p.id}">
+    ${avatar(p.name)}${esc(p.name)}<small class="num ${tone(p.net)}">${signed(p.net)}</small></button>`;
+  const { el, close } = openSheet(
+    `<h3>Chuyển số dư</h3><p class="sheet-sub">Người thắng chuyển một phần số thắng cho người thua, chỉ tính trong tổng tuần này.</p>
+     <form><div class="field"><span>Người thắng chuyển</span><div class="chips" data-list="from"></div></div>
+       <div class="field"><span>Cho người thua</span><div class="chips" data-list="to"></div></div>
+       <label class="field"><span>Số tiền</span>
+         <input class="input num" data-amount inputmode="numeric" pattern="[0-9]*" autocomplete="off" enterkeyhint="done"><small data-hint></small></label>
+       <div class="btn-row"><button type="button" class="btn" data-cancel>Huỷ</button><button class="btn brass" data-ok>Chuyển</button></div>
+     </form>`);
+  const amount = el.querySelector('[data-amount]'), okBtn = el.querySelector('[data-ok]');
+  const draw = () => {
+    el.querySelector('[data-list="from"]').innerHTML = winners.map((p) => chip(p, from, 'from')).join('');
+    el.querySelector('[data-list="to"]').innerHTML = losers.map((p) => chip(p, to, 'to')).join('');
+    if (!touched) amount.value = fmt(max());
+    check();
+  };
+  const check = () => {
+    const v = +digits(amount.value) || 0, m = max();
+    el.querySelector('[data-hint]').innerHTML = v > m ? `<b class="neg">Tối đa ${fmt(m)}</b>`
+      : `${esc(byId.get(from).name)} còn ${signed(byId.get(from).net - v)}, ${esc(byId.get(to).name)} còn ${signed(byId.get(to).net + v)}`;
+    okBtn.disabled = !v || v > m;
+  };
+  el.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-from],[data-to]');
+    if (!b) return;
+    if (b.dataset.from) from = +b.dataset.from;
+    else to = +b.dataset.to;
+    draw();
+  });
+  amount.addEventListener('input', () => {
+    touched = true;
+    const d = digits(amount.value);
+    amount.value = d ? fmt(+d) : '';
+    check();
+  });
+  el.querySelector('[data-cancel]').onclick = close;
+  el.querySelector('form').onsubmit = (e) => {
+    e.preventDefault();
+    const v = +digits(amount.value) || 0;
+    if (!v || v > max()) return;
+    close();
+    mutate('POST', '/transfers', { week: key, from, to, amount: v }, 'Đã chuyển số dư');
+  };
+  draw();
+}
+
+async function deleteTransfer(id) {
+  const x = (S.data.transfers || []).find((t) => t.id === id);
+  if (!x || !(await ensureAuth())) return;
+  const ok = await confirmSheet({
+    title: 'Xoá lần chuyển này?',
+    message: `${esc(pname(x.from))} → ${esc(pname(x.to))}: <b class="num">${fmt(x.amount)}</b>. Tổng tuần của hai người trở lại như trước khi chuyển.`,
+    ok: 'Xoá', danger: true,
+  });
+  if (ok) mutate('DELETE', `/transfers/${id}`, undefined, 'Đã xoá lần chuyển');
+}
+
+/** Sheet chia lệch khi ép chốt: gợi ý theo splitDiff, chỉnh được số của từng người.
+ *  Ô nhập là độ lớn (luôn dương); chiều trừ/cộng theo dấu của độ lệch. Trả về [{ player_id, amt }] hoặc null nếu huỷ. */
+function splitSheet(c) {
+  const sign = Math.sign(c.diff), verb = sign > 0 ? 'Trừ' : 'Cộng';
+  const suggest = new Map(splitDiff(c.rows, c.diff).map((x) => [x.player_id, Math.abs(x.amt)]));
+  const rows = [...c.rows].sort((a, b) => b.net - a.net);
+  return new Promise((resolve) => {
+    let out = null;
+    const { el, close } = openSheet(
+      `<h3>Tổng chưa khớp</h3>
+       <div class="sheet-sub">Tổng dương <b class="num pos">${signed(c.pos)}</b>, tổng âm <b class="num neg">${signed(c.neg)}</b>, lệch <b class="num">${signed(c.diff)}</b>.
+         Gợi ý chia cho người dương theo tỉ lệ thắng, bội của 5${sign > 0 ? ', người thắng ít nhất bị trừ không quá 1/5 số thắng' : ''}. Sửa số của từng người nếu cần.</div>
+       <div class="split-list">${rows.map((r) => `
+         <label class="split-row"><span class="split-name"><b>${esc(r.name)}</b><small class="num ${tone(r.net)}">${signed(r.net)}</small></span>
+           <span class="split-verb">${verb}</span>
+           <input class="input num" data-split="${r.player_id}" inputmode="numeric" pattern="[0-9]*" autocomplete="off" enterkeyhint="done"
+             placeholder="0" value="${suggest.get(r.player_id) ? fmt(suggest.get(r.player_id)) : ''}" aria-label="${verb} lệch của ${esc(r.name)}"></label>`).join('')}
+       </div>
+       <div class="split-foot"><span>Đã chia <b class="num" data-done></b></span><span data-left></span></div>
+       <div class="actions"><button class="action danger" data-ok>Chốt và chia lệch</button>
+         <button class="action" data-reset>Dùng lại gợi ý</button>
+         <button class="action cancel" data-no>Kiểm tra lại</button></div>`,
+      { onClose: () => resolve(out) });
+    const inputs = [...el.querySelectorAll('[data-split]')];
+    const okBtn = el.querySelector('[data-ok]');
+    const read = () => inputs.map((i) => ({ player_id: +i.dataset.split, amt: sign * (+digits(i.value) || 0) }));
+    const draw = () => {
+      const done = read().reduce((t, x) => t + x.amt, 0), left = c.diff - done;
+      el.querySelector('[data-done]').textContent = fmt(Math.abs(done));
+      const over = Math.sign(left) === -sign;
+      el.querySelector('[data-left]').innerHTML = !left ? `${I.check}Hết lệch`
+        : over ? `<b class="neg">Chia quá ${fmt(Math.abs(left))}</b>` : `Còn lệch <b class="num">${signed(left)}</b>`;
+      okBtn.disabled = over;
+    };
+    el.addEventListener('input', (e) => {
+      if (!e.target.matches('[data-split]')) return;
+      const d = digits(e.target.value);
+      e.target.value = d ? fmt(+d) : '';
+      draw();
+    });
+    el.querySelector('[data-reset]').onclick = () => {
+      for (const i of inputs) { const v = suggest.get(+i.dataset.split); i.value = v ? fmt(v) : ''; }
+      draw();
+    };
+    okBtn.onclick = () => { out = read().filter((x) => x.amt); close(); };
+    el.querySelector('[data-no]').onclick = close;
+    draw();
+  });
+}
+
 async function closeSession() {
   const s = currentSession();
   if (!s || s.closed_at) return;
@@ -1135,21 +1278,10 @@ async function closeSession() {
     $(`.pcard[data-pid="${first.player_id}"] [data-balance]`)?.focus();
     return;
   }
-  let force = false;
+  let force = false, shares = null;
   if (c.diff !== 0) {
-    if (!c.rows.some((r) => r.net > 0)) return toast('Không có người dương để chia phần lệch', 'err');
-    const shares = splitDiff(c.rows, c.diff);
-    const residual = c.diff - shares.reduce((t, x) => t + x.amt, 0);
-    const ok = await confirmSheet({
-      title: 'Tổng chưa khớp',
-      message: `Tổng dương <b class="num pos">${signed(c.pos)}</b>, tổng âm <b class="num neg">${signed(c.neg)}</b>, lệch <b class="num">${signed(c.diff)}</b>.
-        ${shares.length ? `Ép chốt sẽ chia phần lệch cho người dương, theo tỉ lệ thắng và theo bội của 5${c.diff > 0 ? ', người thắng ít nhất bị trừ không quá 1/5 số thắng' : ''}:
-        <div class="summary-box num">${shares.map((x) =>
-          `<div><span>${esc(x.name)}</span><b class="${tone(-x.amt)}">${signed(-x.amt)}</b></div>`).join('')}</div>` : ''}
-        ${residual ? `Còn lệch <b class="num">${signed(residual)}</b> không chia được theo bội của 5, buổi sẽ chốt với độ lệch này.` : ''}`,
-      ok: 'Chốt và chia lệch', cancel: 'Kiểm tra lại', danger: true,
-    });
-    if (!ok) return;
+    shares = await splitSheet(c);
+    if (!shares) return;
     force = true;
   }
   const ok = force || await confirmSheet({
@@ -1164,11 +1296,11 @@ async function closeSession() {
   if (!ok) return;
   try {
     await flushSave();
-    const r = await api('POST', `/sessions/${s.id}/close`, { force });
+    const r = await api('POST', `/sessions/${s.id}/close`, force ? { force, shares } : { force });
     applyState(r.state);
     go('session', s.id);
     if (!force) chipRain();
-    toast(force ? 'Đã chốt buổi, phần lệch đã chia cho người dương' : 'Đã chốt buổi', 'ok');
+    toast(force ? 'Đã chốt buổi, phần lệch đã chia' : 'Đã chốt buổi', 'ok');
   } catch (err) {
     toast(err.message, 'err');
   }
@@ -1460,6 +1592,8 @@ const ACTIONS = {
   back: () => go('history'),
   'view-session': (b) => go('session', +b.dataset.id),
   'pick-week': (b) => { S.weekKey = b.dataset.key; render(); },
+  'transfer-new': () => transferSheet(S.weekKey),
+  'transfer-del': (b) => deleteTransfer(+b.dataset.id),
   'new-session': () => newSessionSheet(),
   'session-menu': () => sessionMenu(),
   'rename-session': () => { const s = currentSession(); if (s) renameSession(s); },

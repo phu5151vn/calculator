@@ -147,6 +147,15 @@ CREATE TABLE IF NOT EXISTS evidence (
 );
 CREATE INDEX IF NOT EXISTS evidence_session ON evidence(session_id);
 CREATE INDEX IF NOT EXISTS evidence_created ON evidence(created_at);
+CREATE TABLE IF NOT EXISTS transfers (
+    id          INTEGER PRIMARY KEY,
+    week        TEXT NOT NULL,            -- YYYY-MM-DD, thứ hai của tuần (theo giờ trên điện thoại)
+    from_player INTEGER NOT NULL REFERENCES players(id), -- người thắng chuyển đi: tổng tuần bị trừ
+    to_player   INTEGER NOT NULL REFERENCES players(id), -- người thua nhận: tổng tuần được cộng
+    amount      INTEGER NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS transfers_week ON transfers(week);
 CREATE TABLE IF NOT EXISTS auth_tokens (
     token_hash TEXT PRIMARY KEY,          -- sha256 của token; token gốc chỉ client giữ
     created_at TEXT NOT NULL,
@@ -272,9 +281,14 @@ def load_state(con) -> dict:
             s["evidence"].append({
                 "id": r["id"], "player_id": r["player_id"], "file": r["file"], "created_at": r["created_at"],
             })
+    transfers = [
+        {"id": r["id"], "week": r["week"], "from": r["from_player"], "to": r["to_player"],
+         "amount": r["amount"], "created_at": r["created_at"]}
+        for r in con.execute("SELECT * FROM transfers ORDER BY week, id")
+    ]
     return {
         "settings": {"unit": get_unit(con), "chips": CHIPS},
-        "players": players, "sessions": sessions,
+        "players": players, "sessions": sessions, "transfers": transfers,
     }
 
 
@@ -662,6 +676,30 @@ def split_diff(nets: list, diff: int) -> list:
     return [(pid, sign * a * LECH_STEP) for (pid, _), a in zip(winners, alloc) if a]
 
 
+def parse_shares(raw, pids: set, diff: int) -> list:
+    """Phần lệch người dùng tự chia: [{player_id, amt}], amt cùng dấu với độ lệch (dương = bị trừ).
+    Tổng không được vượt quá độ lệch; chia thiếu thì phần còn lại để nguyên là lệch."""
+    if not isinstance(raw, list):
+        raise ApiError(400, "Phần chia lệch không hợp lệ")
+    out, seen, total = [], set(), 0
+    for it in raw:
+        if not isinstance(it, dict):
+            raise ApiError(400, "Phần chia lệch không hợp lệ")
+        pid = as_int(it.get("player_id"), 1, 2**62, "Người chơi")
+        if pid not in pids or pid in seen:
+            raise ApiError(400, "Người chơi trong phần chia lệch không hợp lệ")
+        seen.add(pid)
+        amt = as_int(it.get("amt"), -MAX_MONEY, MAX_MONEY, "Phần chia lệch")
+        if amt and (amt > 0) != (diff > 0):
+            raise ApiError(400, "Phần chia lệch phải cùng chiều với độ lệch")
+        if amt:
+            out.append((pid, amt))
+            total += amt
+    if abs(total) > abs(diff):
+        raise ApiError(409, "Chia quá độ lệch", code="mismatch", diff=diff)
+    return out
+
+
 def h_session_close(con, body, sid):
     sid = int(sid)
     force = body.get("force") is True
@@ -682,9 +720,12 @@ def h_session_close(con, body, sid):
         if diff:
             if not force:
                 raise ApiError(409, "Tổng dương và tổng âm chưa khớp", code="mismatch", diff=diff)
-            if not any(n > 0 for _, n in nets):
-                raise ApiError(409, "Không có người dương để chia phần lệch", code="mismatch", diff=diff)
-            shares = split_diff(nets, diff)  # có thể rỗng: lệch dưới 3 thì không chia
+            if body.get("shares") is not None:
+                shares = parse_shares(body["shares"], {pid for pid, _ in nets}, diff)
+            else:
+                if not any(n > 0 for _, n in nets):
+                    raise ApiError(409, "Không có người dương để chia phần lệch", code="mismatch", diff=diff)
+                shares = split_diff(nets, diff)  # có thể rỗng: lệch dưới 3 thì không chia
             con.executemany(
                 "UPDATE entries SET adjust = ? WHERE session_id = ? AND player_id = ?",
                 [(amt, sid, pid) for pid, amt in shares],
@@ -699,6 +740,39 @@ def h_session_reopen(con, body, sid):
         get_session(con, sid)
         con.execute("UPDATE sessions SET closed_at = NULL, reopened = 1 WHERE id = ?", (sid,))
         con.execute("UPDATE entries SET adjust = 0 WHERE session_id = ?", (sid,))
+    return {"state": load_state(con)}
+
+
+def h_transfer_create(con, body):
+    """Chuyển số dư trong một tuần: người thắng (from) chuyển cho người thua (to).
+    Giới hạn theo số thắng/thua còn lại do trang kiểm tra (tuần tính theo giờ trên điện thoại)."""
+    week = body.get("week")
+    try:
+        ok = isinstance(week, str) and date.fromisoformat(week).weekday() == 0 and len(week) == 10
+    except ValueError:
+        ok = False
+    if not ok:
+        raise ApiError(400, "Tuần không hợp lệ")
+    src = as_int(body.get("from"), 1, 2**62, "Người chuyển")
+    dst = as_int(body.get("to"), 1, 2**62, "Người nhận")
+    if src == dst:
+        raise ApiError(400, "Người chuyển và người nhận phải khác nhau")
+    amount = as_int(body.get("amount"), 1, MAX_MONEY, "Số tiền chuyển")
+    with write_tx(con):
+        found = con.execute("SELECT COUNT(*) FROM players WHERE id IN (?, ?)", (src, dst)).fetchone()[0]
+        if found != 2:
+            raise ApiError(400, "Có người chơi không tồn tại")
+        con.execute(
+            "INSERT INTO transfers(week, from_player, to_player, amount, created_at) VALUES(?, ?, ?, ?, ?)",
+            (week, src, dst, amount, now_iso()),
+        )
+    return {"state": load_state(con)}
+
+
+def h_transfer_delete(con, body, tid):
+    with write_tx(con):
+        if not con.execute("DELETE FROM transfers WHERE id = ?", (int(tid),)).rowcount:
+            raise ApiError(404, "Không tìm thấy lần chuyển này")
     return {"state": load_state(con)}
 
 
@@ -797,6 +871,7 @@ def purge_old() -> tuple[int, int]:
                 "(SELECT id FROM sessions WHERE closed_at IS NOT NULL AND created_at < ?)", (cutoff, cutoff))]
             con.execute("DELETE FROM evidence WHERE created_at < ?", (cutoff,))
             con.execute("DELETE FROM sessions WHERE closed_at IS NOT NULL AND created_at < ?", (cutoff,))
+            con.execute("DELETE FROM transfers WHERE week < ?", (cutoff[:10],))
         known = {r["file"] for r in con.execute("SELECT file FROM evidence")}
     finally:
         con.close()
@@ -899,6 +974,8 @@ ROUTES = [
     ("POST",   r"/api/samples",                    h_sample_upload,  "token"),
     ("POST",   r"/api/sessions/(\d+)/players/(\d+)/evidence", h_evidence_upload, "token_if_reopened"),
     ("DELETE", r"/api/evidence/(\d+)",              h_evidence_delete, "token"),
+    ("POST",   r"/api/transfers",                  h_transfer_create, "token"),
+    ("DELETE", r"/api/transfers/(\d+)",             h_transfer_delete, "token"),
 ]
 PHOTO_ROUTES = (h_sample_upload, h_evidence_upload)  # nhận body lớn (ảnh base64)
 NO_CHANGE = (h_auth_pin, h_auth_logout, h_sample_upload)  # ghi nhưng không đổi dữ liệu trên trang
