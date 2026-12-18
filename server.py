@@ -62,6 +62,13 @@ MAX_BODY = 256 * 1024
 MAX_VIP = 999
 MAX_MONEY = 10**12
 MAX_ENTRIES = 60
+DEFAULT_FUND_RATE = 10    # % số thắng của người dương thu vào quỹ khi chốt tuần
+MAX_FUND_RATE = 50
+FUND_STEP = 5             # phần quỹ làm tròn LÊN tới bội của 5
+NOTE_MIN, NOTE_MAX = 3, 200
+FUND_CATEGORIES = ("reward", "supply", "other")  # phần thưởng / vật dụng / khác
+# Tuần tính theo giờ trên điện thoại (Việt Nam, UTC+7, không đổi giờ mùa hè).
+UTC_OFFSET = timedelta(hours=int(os.environ.get("CALC_UTC_OFFSET", "7")))
 NAME_MAX = 40
 PIN_ITER = 200_000
 PIN_MAX_FAIL = 5          # sai quá số lần này thì khoá IP đó
@@ -156,6 +163,25 @@ CREATE TABLE IF NOT EXISTS transfers (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS transfers_week ON transfers(week);
+CREATE TABLE IF NOT EXISTS weeks (
+    week      TEXT PRIMARY KEY,           -- YYYY-MM-DD, thứ hai của tuần
+    closed_at TEXT,                       -- NULL = chưa chốt / đang mở lại để sửa
+    rate      INTEGER NOT NULL,           -- % thu quỹ lúc chốt, để đổi tỉ lệ sau không ảnh hưởng tuần cũ
+    reopened  INTEGER NOT NULL DEFAULT 0  -- 1 = đã từng chốt rồi mở lại: chốt lại cần token
+);
+-- Sổ quỹ, giữ mãi (không xoá theo 2 tháng như buổi): tổng quỹ = tổng thu − tổng chi.
+CREATE TABLE IF NOT EXISTS fund (
+    id         INTEGER PRIMARY KEY,
+    kind       TEXT NOT NULL CHECK (kind IN ('in', 'out')),
+    week       TEXT,                      -- dòng thu: tuần đã chốt
+    player_id  INTEGER REFERENCES players(id), -- dòng thu: người đóng
+    base       INTEGER,                   -- dòng thu: số thắng tuần của người đó lúc chốt
+    amount     INTEGER NOT NULL,          -- luôn dương
+    category   TEXT,                      -- dòng chi: reward / supply / other
+    note       TEXT,                      -- dòng chi: lý do rút, bắt buộc
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS fund_week ON fund(week);
 CREATE TABLE IF NOT EXISTS paid (
     week      TEXT NOT NULL,              -- YYYY-MM-DD, thứ hai của tuần
     player_id INTEGER NOT NULL REFERENCES players(id),
@@ -252,6 +278,14 @@ class write_tx:
         return False
 
 
+def get_fund_rate(con) -> int:
+    row = con.execute("SELECT value FROM settings WHERE key = 'fund_rate'").fetchone()
+    try:
+        return int(row["value"]) if row else DEFAULT_FUND_RATE
+    except ValueError:
+        return DEFAULT_FUND_RATE
+
+
 def get_unit(con) -> int:
     row = con.execute("SELECT value FROM settings WHERE key = 'unit'").fetchone()
     try:
@@ -296,9 +330,19 @@ def load_state(con) -> dict:
         {"week": r["week"], "player_id": r["player_id"], "paid_at": r["paid_at"]}
         for r in con.execute("SELECT * FROM paid ORDER BY week, player_id")
     ]
+    weeks = [
+        {"week": r["week"], "closed_at": r["closed_at"], "rate": r["rate"], "reopened": bool(r["reopened"])}
+        for r in con.execute("SELECT * FROM weeks ORDER BY week")
+    ]
+    fund = [
+        {"id": r["id"], "kind": r["kind"], "week": r["week"], "player_id": r["player_id"], "base": r["base"],
+         "amount": r["amount"], "category": r["category"], "note": r["note"], "created_at": r["created_at"]}
+        for r in con.execute("SELECT * FROM fund ORDER BY created_at, id")
+    ]
     return {
-        "settings": {"unit": get_unit(con), "chips": CHIPS},
+        "settings": {"unit": get_unit(con), "fund_rate": get_fund_rate(con), "chips": CHIPS},
         "players": players, "sessions": sessions, "transfers": transfers, "paid": paid,
+        "weeks": weeks, "fund": fund,
     }
 
 
@@ -444,12 +488,19 @@ def h_state(con, body):
 
 
 def h_settings(con, body):
-    unit = as_int(body.get("unit"), 1, MAX_MONEY, "Giá 1 VIP")
+    """Sửa giá 1 VIP mặc định và/hoặc % thu quỹ; chỉ đụng tới trường được gửi lên."""
+    vals = {}
+    if "unit" in body:
+        vals["unit"] = as_int(body["unit"], 1, MAX_MONEY, "Giá 1 VIP")
+    if "fund_rate" in body:
+        vals["fund_rate"] = as_int(body["fund_rate"], 0, MAX_FUND_RATE, "Phần trăm thu quỹ")
+    if not vals:
+        raise ApiError(400, "Không có gì để lưu")
     with write_tx(con):
-        con.execute(
-            "INSERT INTO settings(key, value) VALUES('unit', ?) "
+        con.executemany(
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (str(unit),),
+            [(k, str(v)) for k, v in vals.items()],
         )
     return {"state": load_state(con)}
 
@@ -532,7 +583,9 @@ def h_session_update(con, body, sid):
 def h_session_delete(con, body, sid):
     sid = int(sid)
     with write_tx(con):
-        get_session(con, sid)
+        row = get_session(con, sid)
+        if row["closed_at"]:
+            require_week_open(con, week_of(row["created_at"]))
         files = [r["file"] for r in con.execute("SELECT file FROM evidence WHERE session_id = ?", (sid,))]
         con.execute("DELETE FROM sessions WHERE id = ?", (sid,))  # evidence xoá theo ON DELETE CASCADE
     remove_evidence_files(files)
@@ -716,6 +769,7 @@ def h_session_close(con, body, sid):
     with write_tx(con):
         row = get_session(con, sid)
         require_open(row)
+        require_week_open(con, week_of(row["created_at"]))
         entries = con.execute(
             "SELECT player_id, vip, balance FROM entries WHERE session_id = ? ORDER BY pos", (sid,)
         ).fetchall()
@@ -747,9 +801,140 @@ def h_session_close(con, body, sid):
 def h_session_reopen(con, body, sid):
     sid = int(sid)
     with write_tx(con):
-        get_session(con, sid)
+        require_week_open(con, week_of(get_session(con, sid)["created_at"]))
         con.execute("UPDATE sessions SET closed_at = NULL, reopened = 1 WHERE id = ?", (sid,))
         con.execute("UPDATE entries SET adjust = 0 WHERE session_id = ?", (sid,))
+    return {"state": load_state(con)}
+
+
+def week_of(created_at: str) -> str:
+    """Thứ hai của tuần chứa thời điểm tạo buổi, theo giờ trên điện thoại (giống weekStart trong app.js)."""
+    d = (datetime.fromisoformat(created_at.replace("Z", "+00:00")) + UTC_OFFSET).date()
+    return str(d - timedelta(days=d.weekday()))
+
+
+def week_closed(con, week: str) -> bool:
+    row = con.execute("SELECT closed_at FROM weeks WHERE week = ?", (week,)).fetchone()
+    return bool(row and row["closed_at"])
+
+
+def require_week_open(con, week: str) -> None:
+    if week_closed(con, week):
+        raise ApiError(409, "Tuần này đã chốt. Mở lại tuần trước khi sửa.", code="week_closed")
+
+
+def fund_fee(net: int, rate: int) -> int:
+    """Phần quỹ của một người dương: rate% số thắng, làm tròn LÊN tới bội của 5, không quá số thắng.
+    Thuật toán phải giống fundFee trong static/app.js."""
+    if net <= 0 or rate <= 0:
+        return 0
+    step = 100 * FUND_STEP
+    return min(net, (net * rate + step - 1) // step * FUND_STEP)
+
+
+def week_nets(con, week: str) -> tuple[dict, list]:
+    """Số cuối tuần của từng người (các buổi đã chốt + chuyển số dư), và danh sách buổi đang mở trong tuần."""
+    nets, open_ids = {}, []
+    for s in con.execute("SELECT id, unit, created_at, closed_at FROM sessions"):
+        if week_of(s["created_at"]) != week:
+            continue
+        if not s["closed_at"]:
+            open_ids.append(s["id"])
+            continue
+        for e in con.execute("SELECT player_id, vip, balance, adjust FROM entries WHERE session_id = ?", (s["id"],)):
+            if e["balance"] is not None:
+                nets[e["player_id"]] = nets.get(e["player_id"], 0) + e["balance"] - s["unit"] * e["vip"] - e["adjust"]
+    for t in con.execute("SELECT from_player, to_player, amount FROM transfers WHERE week = ?", (week,)):
+        nets[t["from_player"]] = nets.get(t["from_player"], 0) - t["amount"]
+        nets[t["to_player"]] = nets.get(t["to_player"], 0) + t["amount"]
+    return nets, open_ids
+
+
+def money(n: int) -> str:
+    """1250000 → "1.250.000", như fmt trong app.js."""
+    return f"{n:,}".replace(",", ".")
+
+
+def fund_balance(con) -> int:
+    row = con.execute(
+        "SELECT COALESCE(SUM(CASE kind WHEN 'in' THEN amount ELSE -amount END), 0) AS b FROM fund"
+    ).fetchone()
+    return row["b"]
+
+
+def h_week_close(con, body, week):
+    """Chốt tuần: thu quỹ rate% từ người dương, khoá buổi và chuyển số dư của tuần.
+    expect = tổng quỹ trang đang hiển thị; khác số server tính (máy khác vừa sửa) thì không chốt."""
+    week = as_week(week)
+    expect = as_int(body.get("expect"), 0, MAX_MONEY, "Tổng quỹ", allow_none=True)
+    with write_tx(con):
+        require_week_open(con, week)
+        nets, open_ids = week_nets(con, week)
+        if open_ids:
+            raise ApiError(409, f"Còn {len(open_ids)} buổi đang mở trong tuần, chốt các buổi đó trước")
+        if not nets:
+            raise ApiError(409, "Tuần chưa có buổi nào đã chốt")
+        rate = get_fund_rate(con)
+        fees = [(pid, net, fund_fee(net, rate)) for pid, net in nets.items()]
+        total = sum(f for _, _, f in fees)
+        if expect is not None and expect != total:
+            raise ApiError(409, "Số liệu tuần vừa thay đổi, xem lại rồi chốt lại", code="stale")
+        now = now_iso()
+        con.execute(
+            "INSERT INTO weeks(week, closed_at, rate) VALUES(?, ?, ?) "
+            "ON CONFLICT(week) DO UPDATE SET closed_at = excluded.closed_at, rate = excluded.rate",
+            (week, now, rate),
+        )
+        con.execute("DELETE FROM fund WHERE kind = 'in' AND week = ?", (week,))
+        con.executemany(
+            "INSERT INTO fund(kind, week, player_id, base, amount, created_at) VALUES('in', ?, ?, ?, ?, ?)",
+            [(week, pid, net, fee, now) for pid, net, fee in fees if fee],
+        )
+    return {"state": load_state(con)}
+
+
+def h_week_reopen(con, body, week):
+    """Mở lại tuần để sửa: gỡ khoản quỹ đã thu của tuần. Không cho nếu quỹ đã rút tới mức sẽ âm."""
+    week = as_week(week)
+    with write_tx(con):
+        if not week_closed(con, week):
+            raise ApiError(409, "Tuần này chưa chốt")
+        took = con.execute("SELECT COALESCE(SUM(amount), 0) AS t FROM fund WHERE kind = 'in' AND week = ?",
+                           (week,)).fetchone()["t"]
+        left = fund_balance(con) - took
+        if left < 0:
+            raise ApiError(409, f"Quỹ đã chi, mở lại tuần sẽ làm quỹ âm {money(-left)}. Xoá bớt lần rút trước.")
+        con.execute("DELETE FROM fund WHERE kind = 'in' AND week = ?", (week,))
+        con.execute("UPDATE weeks SET closed_at = NULL, reopened = 1 WHERE week = ?", (week,))
+    return {"state": load_state(con)}
+
+
+def h_fund_withdraw(con, body):
+    amount = as_int(body.get("amount"), 1, MAX_MONEY, "Số tiền rút")
+    category = body.get("category")
+    if category not in FUND_CATEGORIES:
+        raise ApiError(400, "Chọn loại chi: phần thưởng, vật dụng hoặc khác")
+    note = body.get("note")
+    note = " ".join(note.split()) if isinstance(note, str) else ""
+    if len(note) < NOTE_MIN:
+        raise ApiError(400, "Phải ghi lý do rút quỹ")
+    if len(note) > NOTE_MAX:
+        raise ApiError(400, f"Lý do tối đa {NOTE_MAX} ký tự")
+    with write_tx(con):
+        bal = fund_balance(con)
+        if amount > bal:
+            raise ApiError(409, f"Quỹ chỉ còn {money(bal)}")
+        con.execute(
+            "INSERT INTO fund(kind, amount, category, note, created_at) VALUES('out', ?, ?, ?, ?)",
+            (amount, category, note, now_iso()),
+        )
+    return {"state": load_state(con)}
+
+
+def h_fund_delete(con, body, fid):
+    with write_tx(con):
+        if not con.execute("DELETE FROM fund WHERE id = ? AND kind = 'out'", (int(fid),)).rowcount:
+            raise ApiError(404, "Không tìm thấy lần rút này")
     return {"state": load_state(con)}
 
 
@@ -773,6 +958,8 @@ def h_paid(con, body, week, pid):
     with write_tx(con):
         if con.execute("SELECT 1 FROM players WHERE id = ?", (pid,)).fetchone() is None:
             raise ApiError(404, "Không tìm thấy người chơi")
+        if not week_closed(con, week):
+            raise ApiError(409, "Chốt tuần trước khi đánh dấu thanh toán", code="week_open")
         if paid:
             con.execute("INSERT OR IGNORE INTO paid(week, player_id, paid_at) VALUES(?, ?, ?)", (week, pid, now_iso()))
         else:
@@ -790,6 +977,7 @@ def h_transfer_create(con, body):
         raise ApiError(400, "Người chuyển và người nhận phải khác nhau")
     amount = as_int(body.get("amount"), 1, MAX_MONEY, "Số tiền chuyển")
     with write_tx(con):
+        require_week_open(con, week)
         found = con.execute("SELECT COUNT(*) FROM players WHERE id IN (?, ?)", (src, dst)).fetchone()[0]
         if found != 2:
             raise ApiError(400, "Có người chơi không tồn tại")
@@ -802,8 +990,11 @@ def h_transfer_create(con, body):
 
 def h_transfer_delete(con, body, tid):
     with write_tx(con):
-        if not con.execute("DELETE FROM transfers WHERE id = ?", (int(tid),)).rowcount:
+        row = con.execute("SELECT week FROM transfers WHERE id = ?", (int(tid),)).fetchone()
+        if row is None:
             raise ApiError(404, "Không tìm thấy lần chuyển này")
+        require_week_open(con, row["week"])
+        con.execute("DELETE FROM transfers WHERE id = ?", (int(tid),))
     return {"state": load_state(con)}
 
 
@@ -984,6 +1175,7 @@ def h_evidence_delete(con, body, eid):
 #   "token": header "Authorization: Bearer <token>" phải là token còn hạn
 #   "token_if_reopened": như "token" nếu buổi (nhóm 1 của path) đã từng chốt rồi mở lại;
 #            buổi mới đang chơi thì ai cũng nhập số / chốt được
+#   "token_if_week_reopened": như "token" nếu tuần (nhóm 1 của path) đã từng chốt rồi mở lại
 ROUTES = [
     ("GET",    r"/api/state",                      h_state,          None),
     ("POST",   r"/api/auth/pin",                   h_auth_pin,       "pin"),
@@ -1009,6 +1201,11 @@ ROUTES = [
     ("POST",   r"/api/transfers",                  h_transfer_create, "token"),
     ("DELETE", r"/api/transfers/(\d+)",             h_transfer_delete, "token"),
     ("PUT",    r"/api/weeks/(\d{4}-\d{2}-\d{2})/paid/(\d+)", h_paid, "token"),
+    # Chốt tuần như chốt buổi: lần đầu ai cũng chốt được, chốt lại sau khi mở lại thì cần token.
+    ("POST",   r"/api/weeks/(\d{4}-\d{2}-\d{2})/close",  h_week_close,  "token_if_week_reopened"),
+    ("POST",   r"/api/weeks/(\d{4}-\d{2}-\d{2})/reopen", h_week_reopen, "token"),
+    ("POST",   r"/api/fund/withdraw",              h_fund_withdraw,  "token"),
+    ("DELETE", r"/api/fund/(\d+)",                 h_fund_delete,    "token"),
 ]
 PHOTO_ROUTES = (h_sample_upload, h_evidence_upload)  # nhận body lớn (ảnh base64)
 NO_CHANGE = (h_auth_pin, h_auth_logout, h_sample_upload)  # ghi nhưng không đổi dữ liệu trên trang
@@ -1120,6 +1317,10 @@ class Handler(BaseHTTPRequestHandler):
                     elif guard == "token_if_reopened":
                         row = con.execute("SELECT reopened FROM sessions WHERE id = ?",
                                           (int(match.group(1)),)).fetchone()
+                        if row is not None and row["reopened"]:
+                            require_token(con, self.headers.get("Authorization"))
+                    elif guard == "token_if_week_reopened":
+                        row = con.execute("SELECT reopened FROM weeks WHERE week = ?", (match.group(1),)).fetchone()
                         if row is not None and row["reopened"]:
                             require_token(con, self.headers.get("Authorization"))
                     elif guard == "token":

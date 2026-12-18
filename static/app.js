@@ -82,7 +82,7 @@ const S = {
   weekKey: null,       // tuần đang xem ở tab "Theo tuần" (ymd thứ hai); null = tuần này
   animate: true,       // chỉ chạy animation vào màn khi đổi tab/đổi buổi, không phải mỗi lần render lại
 };
-const TAB_KEYS = ['session', 'history', 'weeks', 'players'];
+const TAB_KEYS = ['session', 'history', 'weeks', 'players', 'fund']; // fund: trang Quỹ, mở từ tab Theo tuần
 // URL #weeks mở thẳng tab đó; #session-12 mở buổi số 12.
 {
   const [tab, id] = location.hash.slice(1).split('-');
@@ -213,6 +213,23 @@ function weekLabel(w) {
 
 /** Các lần chuyển số dư của một tuần (key = ymd thứ hai). */
 const weekTransfers = (key) => (S.data.transfers || []).filter((t) => t.week === key);
+/** Phần quỹ của một người dương: rate% số thắng, làm tròn LÊN tới bội của 5, không quá số thắng
+ *  (giống fund_fee trong server.py). */
+const fundFee = (net, rate) => (net > 0 && rate > 0 ? Math.min(net, Math.floor((net * rate + 499) / 500) * 5) : 0);
+/** Trạng thái chốt của một tuần: { week, closed_at, rate, reopened } hoặc null nếu chưa từng chốt. */
+const weekState = (key) => (S.data.weeks || []).find((x) => x.week === key) || null;
+const weekIsClosed = (key) => !!weekState(key)?.closed_at;
+/** Quỹ đã thu của một tuần đã chốt: Map player_id → số đóng. */
+const weekFund = (key) => new Map((S.data.fund || []).filter((f) => f.kind === 'in' && f.week === key).map((f) => [f.player_id, f.amount]));
+const fundTotals = () => {
+  let inn = 0, out = 0;
+  for (const f of S.data.fund || []) if (f.kind === 'in') inn += f.amount; else out += f.amount;
+  return { inn, out, balance: inn - out };
+};
+const FUND_CATS = { reward: 'Phần thưởng', supply: 'Vật dụng', other: 'Khác' };
+/** Chủ nhật cuối tuần (key = ymd thứ hai). */
+const weekEnd = (key) => { const d = new Date(`${key}T00:00:00`); d.setDate(d.getDate() + 6); return d; };
+
 /** Những người đã thanh toán xong trong tuần: Map player_id → paid_at. */
 const weekPaid = (key) => new Map((S.data.paid || []).filter((x) => x.week === key).map((x) => [x.player_id, x.paid_at]));
 
@@ -547,7 +564,7 @@ function render() {
       : `<div class="boot"><div class="boot-logo">${I.coins}</div></div>`;
     return;
   }
-  const views = { session: viewSession, history: viewHistory, weeks: viewWeeks, players: viewPlayers };
+  const views = { session: viewSession, history: viewHistory, weeks: viewWeeks, players: viewPlayers, fund: viewFund };
   app.innerHTML = views[S.tab]() + tabbar();
   S.animate = false;
 }
@@ -563,7 +580,7 @@ function tabbar() {
   ];
   const live = openSessions().length > 0;
   return `<nav class="tabbar"><div class="tabbar-inner">${tabs
-    .map(([k, label, icon]) => `<button class="tab ${S.tab === k ? 'on' : ''}" data-action="tab" data-tab="${k}">
+    .map(([k, label, icon]) => `<button class="tab ${S.tab === k || (k === 'weeks' && S.tab === 'fund') ? 'on' : ''}" data-action="tab" data-tab="${k}">
         ${icon}<span>${label}</span>${k === 'session' && live && S.tab !== 'session' ? '<i class="dot"></i>' : ''}</button>`)
     .join('')}</div></nav>`;
 }
@@ -765,7 +782,16 @@ function viewWeeks() {
 
   const transfers = weekTransfers(key);
   const t = weekTotals(w.sessions, transfers);
-  const canMove = t.players.some((p) => p.net > 0) && t.players.some((p) => p.net < 0);
+  const ws = weekState(key), wkClosed = !!ws?.closed_at;
+  // Quỹ: tuần đã chốt lấy đúng số đã thu; chưa chốt thì tính trước theo % hiện tại để xem.
+  const taken = wkClosed ? weekFund(key) : null;
+  const rate = wkClosed ? ws.rate : S.data.settings.fund_rate ?? 10;
+  for (const p of t.players) {
+    p.fee = taken ? taken.get(p.id) || 0 : fundFee(p.net, rate);
+    p.take = p.net - p.fee;
+  }
+  const fundSum = t.players.reduce((a, p) => a + p.fee, 0);
+  const canMove = !wkClosed && t.players.some((p) => p.net > 0) && t.players.some((p) => p.net < 0);
   const paid = weekPaid(key);
   // Người chưa thanh toán lên đầu, theo trạng thái lúc mở trang (F5): bấm tick thì hàng không nhảy chỗ.
   if (!S.paidOrder.has(key)) S.paidOrder.set(key, new Set(paid.keys()));
@@ -784,29 +810,196 @@ function viewWeeks() {
         <div class="wstat"><span>Độ lệch</span><b class="num ${t.diff ? 'neg' : ''}">${signed(t.diff)}</b></div>
       </div>
     </section>
+    ${t.players.length ? weekFundCard({ key, ws, rate, fundSum, payers: t.players.filter((p) => p.fee).length, open }) : ''}
     ${t.players.length ? `<h2 class="group-title">Theo người chơi <small>${t.players.length} người</small></h2>
-      ${settleBox(t.players, paid)}
-      <div class="rows">${ranked.map((p) => playerWeekRow(p, paid)).join('')}</div>` : ''}
+      ${wkClosed ? settleBox(t.players, paid, fundSum) : ''}
+      <div class="rows">${ranked.map((p) => playerWeekRow(p, paid, wkClosed)).join('')}</div>` : ''}
     ${t.players.length ? `<h2 class="group-title">Chuyển số dư <small>${transfers.length ? `${transfers.length} lần` : 'thắng → thua'}</small></h2>
       ${transfers.length ? `<div class="rows">${transfers.map((x) => `<div class="row">
         ${avatar(pname(x.from), 'sm')}
         <div class="pname"><b>${esc(pname(x.from))} → ${esc(pname(x.to))}</b><small>${dm(new Date(x.created_at))}</small></div>
         <span class="amount num">${fmt(x.amount)}</span>
-        <button class="icon-btn ghost" data-action="transfer-del" data-id="${x.id}" aria-label="Xoá lần chuyển này">${I.x}</button></div>`).join('')}</div>` : ''}
+        ${wkClosed ? '' : `<button class="icon-btn ghost" data-action="transfer-del" data-id="${x.id}" aria-label="Xoá lần chuyển này">${I.x}</button>`}</div>`).join('')}</div>` : ''}
       ${canMove ? `<button class="add-btn" data-action="transfer-new">${I.plus}Chuyển số dư người thắng cho người thua</button>`
+        : wkClosed ? (transfers.length ? '' : '<p class="note">Tuần đã chốt, không chuyển thêm được.</p>')
         : transfers.length ? '' : '<p class="note">Cần có cả người thắng và người thua trong tuần.</p>'}` : ''}
     ${closed.length ? `<h2 class="group-title">Các buổi đã chốt <small>${closed.length} buổi</small></h2>
-      <div class="rows">${closed.map(sessionRow).join('')}</div>` : ''}`);
+      <div class="rows">${closed.map(sessionRow).join('')}</div>` : ''}
+    ${wkClosed ? `<div class="btn-row week-reopen"><button class="btn" data-action="week-reopen">${I.lock}Mở lại tuần để sửa</button></div>` : ''}`);
+}
+
+/** Khung chốt tuần / quỹ ngay dưới tổng tuần. Chưa chốt: xem trước quỹ sẽ thu và nút Chốt tuần.
+ *  Đã chốt: quỹ thu tuần này + tổng quỹ, bấm để sang trang Quỹ. */
+function weekFundCard({ key, ws, rate, fundSum, payers, open }) {
+  const { balance } = fundTotals();
+  const link = `<button class="fund-link" data-action="fund"><span>Tổng quỹ hiện có</span><b class="num">${fmt(balance)}</b>${I.chev}</button>`;
+  if (ws?.closed_at) {
+    return `<section class="wfund closed">
+      <div class="wfund-head"><span class="status closed">${I.lock}Đã chốt tuần ${dm(new Date(ws.closed_at))}</span><small>thu ${ws.rate}%</small></div>
+      <div class="wfund-main"><span>Quỹ thu tuần này</span><b class="num brass">+${fmt(fundSum)}</b><small>${payers ? `từ ${payers} người thắng` : 'không ai phải đóng'}</small></div>
+      ${link}</section>`;
+  }
+  const notEnded = new Date() <= weekEnd(key);
+  return `<section class="wfund">
+    <div class="wfund-head"><b>Chốt tuần</b>${ws?.reopened ? `<span class="status closed">${I.lock}Đang mở lại để sửa</span>` : `<small>thu quỹ ${rate}%</small>`}</div>
+    <div class="wfund-main"><span>Quỹ sẽ thu</span><b class="num brass">+${fmt(fundSum)}</b><small>${payers ? `từ ${payers} người thắng, ${rate}% số thắng làm tròn lên bội của 5` : 'không ai phải đóng'}</small></div>
+    ${open ? `<p class="wfund-warn err">Còn ${open} buổi đang mở trong tuần. Chốt các buổi đó trước.</p>`
+      : notEnded ? `<p class="wfund-warn">Tuần chưa kết thúc (đến CN ${dm(weekEnd(key))}). Chốt sớm thì buổi chơi thêm trong tuần phải mở lại tuần mới chốt được.</p>` : ''}
+    <button class="btn brass block" data-action="week-close" ${open ? 'disabled' : ''}>Chốt tuần</button>
+    ${link}</section>`;
+}
+
+/* ---------------------------------------------------------------- trang Quỹ (mở từ tab Theo tuần) */
+
+function viewFund() {
+  const { inn, out, balance } = fundTotals();
+  const rows = [];
+  const byWeek = new Map();
+  for (const f of S.data.fund || []) {
+    if (f.kind === 'out') { rows.push({ at: f.created_at, out: f }); continue; }
+    if (!byWeek.has(f.week)) byWeek.set(f.week, { week: f.week, at: f.created_at, items: [] });
+    byWeek.get(f.week).items.push(f);
+  }
+  for (const w of byWeek.values()) rows.push({ at: w.at, wk: w });
+  rows.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+  const weekRow = (w) => {
+    const sum = w.items.reduce((t, f) => t + f.amount, 0);
+    const start = new Date(`${w.week}T00:00:00`);
+    return `<details class="fund-week"><summary class="row">
+        <span class="fund-ico in">${I.plus}</span>
+        <div class="pname"><b>Tuần ${dm(start)} – ${dm(weekEnd(w.week))}</b><small>${w.items.length} người đóng · chốt ${dm(new Date(w.at))}</small></div>
+        <span class="amount num pos">+${fmt(sum)}</span><span class="chev">${I.down}</span></summary>
+      <div class="fund-detail">${w.items.sort((a, b) => b.amount - a.amount).map((f) => `<div><span>${esc(pname(f.player_id))}
+        <small class="num">thắng ${signed(f.base)}</small></span><b class="num">+${fmt(f.amount)}</b></div>`).join('')}</div></details>`;
+  };
+  const outRow = (f) => `<div class="row">
+      <span class="fund-ico out">${I.coins}</span>
+      <div class="pname"><b>${esc(f.note)}</b><small>${FUND_CATS[f.category] || 'Khác'} · ${dm(new Date(f.created_at))}</small></div>
+      <span class="amount num neg">${MINUS}${fmt(f.amount)}</span>
+      <button class="icon-btn ghost" data-action="fund-del" data-id="${f.id}" aria-label="Xoá lần rút này">${I.x}</button></div>`;
+  return screen(`<header class="top"><div class="top-row"><div class="top-left">
+      <button class="back" data-action="tab" data-tab="weeks">${I.back}Theo tuần</button></div></div>
+      <h1 class="title">Quỹ</h1><div class="meta">Thu ${S.data.settings.fund_rate ?? 10}% số thắng mỗi tuần khi chốt tuần</div></header>
+    <section class="fund-hero">
+      <span>Tổng quỹ hiện có</span><b class="num">${fmt(balance)}</b>
+      <div class="fund-split"><div><span>Đã thu</span><b class="num pos">+${fmt(inn)}</b></div>
+        <div><span>Đã chi</span><b class="num neg">${out ? MINUS : ''}${fmt(out)}</b></div></div>
+      <button class="btn brass block" data-action="fund-withdraw" ${balance > 0 ? '' : 'disabled'}>Rút quỹ</button>
+    </section>
+    <h2 class="group-title">Lịch sử <small>${rows.length ? `${rows.length} khoản` : ''}</small></h2>
+    ${rows.length ? `<div class="rows">${rows.map((r) => (r.out ? outRow(r.out) : weekRow(r.wk))).join('')}</div>`
+      : '<p class="note">Chưa có khoản nào. Quỹ được thu khi chốt tuần ở tab Theo tuần.</p>'}`);
+}
+
+async function closeWeek(key) {
+  if (!key) return;
+  const ws = weekState(key);
+  if (ws?.reopened && !(await ensureAuth('Tuần đã mở lại, cần mã PIN để chốt lại.'))) return;
+  const sessions = S.data.sessions.filter((x) => ymd(weekStart(new Date(x.created_at))) === key);
+  const open = sessions.filter((x) => !x.closed_at).length;
+  if (open) return toast(`Còn ${open} buổi đang mở trong tuần`, 'err');
+  const t = weekTotals(sessions, weekTransfers(key));
+  if (!t.players.length) return toast('Tuần chưa có buổi nào đã chốt', 'err');
+  const rate = S.data.settings.fund_rate ?? 10;
+  const payers = t.players.map((p) => ({ ...p, fee: fundFee(p.net, rate) })).filter((p) => p.fee);
+  const total = payers.reduce((a, p) => a + p.fee, 0);
+  const notEnded = new Date() <= weekEnd(key);
+  const ok = await confirmSheet({
+    title: `Chốt ${weekLabel({ key, start: new Date(`${key}T00:00:00`) }).title.toLowerCase()}?`,
+    message: `${payers.length ? `Thu quỹ ${rate}% số thắng, làm tròn lên bội của 5:
+      <div class="summary-box num fee-box">${payers.map((p) => `<div><span>${esc(p.name)}</span>
+        <em>${signed(p.net)} − ${fmt(p.fee)} =</em><b class="pos">${signed(p.net - p.fee)}</b></div>`).join('')}
+        <div class="fee-total"><span>Vào quỹ</span><b class="brass">+${fmt(total)}</b></div></div>` : 'Không có người thắng nào phải đóng quỹ.'}
+      <p class="fee-after">Sau khi chốt: khoá chuyển số dư và các buổi của tuần, bắt đầu đánh dấu thanh toán.${notEnded
+        ? ` <b>Tuần chưa kết thúc</b> (đến CN ${dm(weekEnd(key))}), buổi chơi thêm trong tuần phải mở lại tuần mới chốt được.` : ''}</p>`,
+    ok: 'Chốt tuần',
+  });
+  if (!ok) return;
+  if (await mutate('POST', `/weeks/${key}/close`, { expect: total }, total ? `Đã chốt tuần, quỹ +${fmt(total)}` : 'Đã chốt tuần')) chipRain();
+}
+
+async function reopenWeek(key) {
+  if (!key || !(await ensureAuth())) return;
+  const sum = [...weekFund(key).values()].reduce((a, b) => a + b, 0);
+  const ok = await confirmSheet({
+    title: 'Mở lại tuần để sửa?',
+    message: `${sum ? `Khoản quỹ <b class="num">${fmt(sum)}</b> đã thu của tuần sẽ được gỡ khỏi quỹ, chốt lại thì tính lại. ` : ''}Đánh dấu thanh toán được giữ nguyên và hiện lại khi chốt lại tuần.`,
+    ok: 'Mở lại tuần',
+  });
+  if (ok) await mutate('POST', `/weeks/${key}/reopen`, {}, 'Đã mở lại tuần');
+}
+
+/** Rút quỹ: số tiền (không quá quỹ hiện có), loại chi và lý do bắt buộc. */
+async function withdrawSheet() {
+  if (!(await ensureAuth('Cần mã PIN để rút quỹ.'))) return;
+  const { balance } = fundTotals();
+  if (balance <= 0) return toast('Quỹ đang trống', 'err');
+  let cat = 'reward';
+  const { el, close } = openSheet(
+    `<h3>Rút quỹ</h3><p class="sheet-sub">Quỹ hiện có <b class="num">${fmt(balance)}</b>.</p>
+     <form><label class="field"><span>Số tiền</span>
+         <input class="input num" data-amount inputmode="numeric" pattern="[0-9]*" autocomplete="off" placeholder="0"><small data-hint></small></label>
+       <div class="field"><span>Dùng để</span><div class="chips" data-cats>${Object.entries(FUND_CATS).map(([k, v]) =>
+         `<button type="button" class="chip-btn cat ${k === cat ? 'on' : ''}" data-cat="${k}">${v}</button>`).join('')}</div></div>
+       <label class="field"><span>Lý do (bắt buộc)</span>
+         <textarea class="input note-input" data-note rows="2" maxlength="200" placeholder="Ví dụ: thưởng người thắng nhiều nhất tháng 12"></textarea></label>
+       <div class="btn-row"><button type="button" class="btn" data-cancel>Huỷ</button><button class="btn brass" data-ok disabled>Rút</button></div>
+     </form>`);
+  const amount = el.querySelector('[data-amount]'), note = el.querySelector('[data-note]'), okBtn = el.querySelector('[data-ok]');
+  const check = () => {
+    const v = +digits(amount.value) || 0;
+    el.querySelector('[data-hint]').innerHTML = v > balance ? `<b class="neg">Quỹ chỉ còn ${fmt(balance)}</b>` : v ? `Quỹ còn lại ${fmt(balance - v)}` : '';
+    okBtn.disabled = !v || v > balance || note.value.trim().length < 3;
+  };
+  amount.addEventListener('input', () => { const d = digits(amount.value); amount.value = d ? fmt(+d) : ''; check(); });
+  note.addEventListener('input', check);
+  el.querySelector('[data-cats]').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-cat]');
+    if (!b) return;
+    cat = b.dataset.cat;
+    el.querySelectorAll('[data-cat]').forEach((x) => x.classList.toggle('on', x === b));
+  });
+  el.querySelector('[data-cancel]').onclick = close;
+  el.querySelector('form').onsubmit = (e) => {
+    e.preventDefault();
+    const v = +digits(amount.value) || 0;
+    if (okBtn.disabled) return;
+    close();
+    mutate('POST', '/fund/withdraw', { amount: v, category: cat, note: note.value.trim() }, `Đã rút ${fmt(v)} khỏi quỹ`);
+  };
+  amount.focus();
+}
+
+async function deleteWithdraw(id) {
+  const f = (S.data.fund || []).find((x) => x.id === id && x.kind === 'out');
+  if (!f || !(await ensureAuth())) return;
+  const ok = await confirmSheet({
+    title: 'Xoá lần rút này?',
+    message: `${esc(f.note)}: <b class="num">${fmt(f.amount)}</b> sẽ quay lại quỹ.`, ok: 'Xoá', danger: true,
+  });
+  if (ok) await mutate('DELETE', `/fund/${id}`, undefined, 'Đã xoá lần rút');
+}
+
+async function editFundRate() {
+  if (!(await ensureAuth())) return;
+  const v = await promptSheet({
+    title: 'Thu quỹ mỗi tuần', sub: 'Phần trăm số thắng của người dương thu vào quỹ khi chốt tuần, làm tròn lên bội của 5. Tuần đã chốt giữ nguyên.',
+    label: 'Phần trăm (0–50)', value: String(S.data.settings.fund_rate ?? 10), numeric: true,
+  });
+  if (v == null) return;
+  const rate = Number(digits(v));
+  if (!digits(v) || rate > 50) return toast('Phần trăm phải từ 0 đến 50', 'err');
+  await mutate('PUT', '/settings', { fund_rate: rate }, `Thu quỹ ${rate}% mỗi tuần`);
 }
 
 /** Tiến độ thanh toán của tuần: bao nhiêu người đã xong, còn phải thu từ người thua và trả cho người thắng. */
-function settleBox(players, paid) {
+function settleBox(players, paid, fundSum) {
   const due = players.filter((p) => p.net);
   if (!due.length) return '';
   const done = due.filter((p) => paid.has(p.id)).length;
   const left = due.filter((p) => !paid.has(p.id));
   const owe = left.filter((p) => p.net < 0), get = left.filter((p) => p.net > 0);
-  const sum = (xs) => xs.reduce((t, p) => t + Math.abs(p.net), 0);
+  const sum = (xs) => xs.reduce((t, p) => t + Math.abs(p.take), 0);
   const pct = Math.round((done / due.length) * 100);
   return `<div class="settle ${done === due.length ? 'all' : ''}">
     <div class="settle-head"><b>${done === due.length ? `${I.check}Đã thanh toán xong cả tuần` : 'Thanh toán'}</b>
@@ -816,26 +1009,31 @@ function settleBox(players, paid) {
       ${owe.length ? `<div><span>Còn thu từ ${owe.length} người thua</span><b class="num neg">${fmt(sum(owe))}</b></div>` : ''}
       ${get.length ? `<div><span>Còn trả cho ${get.length} người thắng</span><b class="num pos">${fmt(sum(get))}</b></div>` : ''}
     </div>` : ''}
+    ${fundSum ? `<div class="settle-left settle-fund"><div><span>Giữ lại cho quỹ</span><b class="num brass">${fmt(fundSum)}</b></div></div>` : ''}
   </div>`;
 }
 
 /** Một người trong tổng tuần: số cuối tuần, và nút trạng thái thanh toán ngay bên dưới số.
  *  Người thua thì "trả", người thắng thì "nhận"; hoà thì không cần thanh toán. */
-function playerWeekRow(p, paid) {
-  const on = paid.has(p.id);
+function playerWeekRow(p, paid, wkClosed) {
+  const on = wkClosed && paid.has(p.id);
   const verb = p.net < 0 ? 'trả' : 'nhận';
   const pop = S.justPaid === p.id;
   const sub = [`${p.count} buổi`];
   if (p.moved) sub.push(`gốc ${signed(p.base)}, ${p.moved < 0 ? 'chuyển đi' : 'nhận'} ${fmt(p.moved)}`);
-  const btn = !p.net ? '<span class="pay-none">Hoà</span>'
+  // Người thắng có đóng quỹ: hiện tổng dương, phần quỹ, số thực nhận (số lớn bên phải là thực nhận).
+  const fee = p.fee ? `<span class="fee-line num"><span>Dương <b class="pos">${signed(p.net)}</b></span>
+      <span>Quỹ <b class="brass">${MINUS}${fmt(p.fee)}</b></span>${wkClosed ? '' : '<span class="fee-tag">dự kiến</span>'}</span>` : '';
+  const btn = !wkClosed ? (p.fee ? '<span class="pay-none">thực nhận</span>' : '')
+    : !p.net ? '<span class="pay-none">Hoà</span>'
     : `<button class="pay ${on ? 'on' : p.net < 0 ? 'out' : 'in'} ${pop ? 'pop' : ''}" data-action="toggle-paid" data-id="${p.id}" aria-pressed="${on}"
         aria-label="${esc(p.name)} ${on ? `đã ${verb}, bấm để bỏ đánh dấu` : `chưa ${verb}, bấm để đánh dấu đã ${verb}`}">
         <i>${I.check}</i>${on ? `Đã ${verb}` : `Chưa ${verb}`}</button>`;
   return `<div class="row wrow ${on ? 'paid' : ''}">
     <span class="rank">${p.rank}</span>
     <span class="av">${avatar(p.name, 'sm')}${on ? `<i class="av-ok">${I.check}</i>` : ''}</span>
-    <div class="pname"><b>${esc(p.name)}</b><small class="num">${sub.join(' · ')}</small></div>
-    <div class="wright"><span class="amount num ${tone(p.net)}">${signed(p.net)}</span>${btn}</div></div>`;
+    <div class="pname"><b>${esc(p.name)}</b><small class="num">${sub.join(' · ')}</small>${fee}</div>
+    <div class="wright"><span class="amount num ${tone(p.take)}">${signed(p.take)}</span>${btn}</div></div>`;
 }
 
 /* ---------------------------------------------------------------- tab: Người chơi */
@@ -872,6 +1070,9 @@ function viewPlayers() {
       <button class="row" data-action="edit-unit">
         <div class="pname"><b>Giá 1 VIP mặc định</b><small>Dùng cho các buổi tạo mới</small></div>
         <span class="val">${fmt(S.data.settings.unit)}</span><span class="chev">${I.chev}</span></button>
+      <button class="row" data-action="edit-fund-rate">
+        <div class="pname"><b>Thu quỹ mỗi tuần</b><small>% số thắng, thu khi chốt tuần</small></div>
+        <span class="val">${S.data.settings.fund_rate ?? 10}%</span><span class="chev">${I.chev}</span></button>
     </div>
     <div class="rows" style="margin-top:12px">
       <button class="row" data-action="upload-samples">
@@ -1654,6 +1855,12 @@ const ACTIONS = {
   'transfer-new': () => transferSheet(S.weekKey),
   'transfer-del': (b) => deleteTransfer(+b.dataset.id),
   'toggle-paid': (b) => togglePaid(S.weekKey, +b.dataset.id),
+  'week-close': () => closeWeek(S.weekKey),
+  'week-reopen': () => reopenWeek(S.weekKey),
+  fund: () => go('fund'),
+  'fund-withdraw': () => withdrawSheet(),
+  'fund-del': (b) => deleteWithdraw(+b.dataset.id),
+  'edit-fund-rate': () => editFundRate(),
   'new-session': () => newSessionSheet(),
   'session-menu': () => sessionMenu(),
   'rename-session': () => { const s = currentSession(); if (s) renameSession(s); },
