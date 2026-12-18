@@ -1024,16 +1024,16 @@ function playerWeekRow(p, paid, wkClosed) {
   // Người thắng có đóng quỹ: hiện tổng dương, phần quỹ, số thực nhận (số lớn bên phải là thực nhận).
   const fee = p.fee ? `<span class="fee-line num"><span>Dương <b class="pos">${signed(p.net)}</b></span>
       <span>Quỹ <b class="brass">${MINUS}${fmt(p.fee)}</b></span>${wkClosed ? '' : '<span class="fee-tag">dự kiến</span>'}</span>` : '';
-  const btn = !wkClosed ? (p.fee ? '<span class="pay-none">thực nhận</span>' : '')
-    : !p.net ? '<span class="pay-none">Hoà</span>'
+  // Ô tick thanh toán chỉ có sau khi chốt tuần; người hoà không cần thanh toán.
+  const tick = !wkClosed || !p.net ? ''
     : `<button class="pay ${on ? 'on' : p.net < 0 ? 'out' : 'in'} ${pop ? 'pop' : ''}" data-action="toggle-paid" data-id="${p.id}" aria-pressed="${on}"
-        aria-label="${esc(p.name)} ${on ? `đã ${verb}, bấm để bỏ đánh dấu` : `chưa ${verb}, bấm để đánh dấu đã ${verb}`}">
-        <i>${I.check}</i>${on ? `Đã ${verb}` : `Chưa ${verb}`}</button>`;
+        aria-label="${esc(p.name)} ${on ? `đã ${verb}, bấm để bỏ đánh dấu` : `chưa ${verb}, bấm để đánh dấu đã ${verb}`}">${I.check}</button>`;
   return `<div class="row wrow ${on ? 'paid' : ''}">
     <span class="rank">${p.rank}</span>
     <span class="av">${avatar(p.name, 'sm')}${on ? `<i class="av-ok">${I.check}</i>` : ''}</span>
     <div class="pname"><b>${esc(p.name)}</b><small class="num">${sub.join(' · ')}</small>${fee}</div>
-    <div class="wright"><span class="amount num ${tone(p.take)}">${signed(p.take)}</span>${btn}</div></div>`;
+    <div class="wright"><div class="wamt"><span class="amount num ${tone(p.take)}">${signed(p.take)}</span>${!wkClosed && p.fee
+      ? '<small>thực nhận</small>' : ''}</div>${tick}</div></div>`;
 }
 
 /* ---------------------------------------------------------------- tab: Người chơi */
