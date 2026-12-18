@@ -156,6 +156,12 @@ CREATE TABLE IF NOT EXISTS transfers (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS transfers_week ON transfers(week);
+CREATE TABLE IF NOT EXISTS paid (
+    week      TEXT NOT NULL,              -- YYYY-MM-DD, thứ hai của tuần
+    player_id INTEGER NOT NULL REFERENCES players(id),
+    paid_at   TEXT NOT NULL,
+    PRIMARY KEY (week, player_id)
+);
 CREATE TABLE IF NOT EXISTS auth_tokens (
     token_hash TEXT PRIMARY KEY,          -- sha256 của token; token gốc chỉ client giữ
     created_at TEXT NOT NULL,
@@ -286,9 +292,13 @@ def load_state(con) -> dict:
          "amount": r["amount"], "created_at": r["created_at"]}
         for r in con.execute("SELECT * FROM transfers ORDER BY week, id")
     ]
+    paid = [
+        {"week": r["week"], "player_id": r["player_id"], "paid_at": r["paid_at"]}
+        for r in con.execute("SELECT * FROM paid ORDER BY week, player_id")
+    ]
     return {
         "settings": {"unit": get_unit(con), "chips": CHIPS},
-        "players": players, "sessions": sessions, "transfers": transfers,
+        "players": players, "sessions": sessions, "transfers": transfers, "paid": paid,
     }
 
 
@@ -743,16 +753,37 @@ def h_session_reopen(con, body, sid):
     return {"state": load_state(con)}
 
 
-def h_transfer_create(con, body):
-    """Chuyển số dư trong một tuần: người thắng (from) chuyển cho người thua (to).
-    Giới hạn theo số thắng/thua còn lại do trang kiểm tra (tuần tính theo giờ trên điện thoại)."""
-    week = body.get("week")
+def as_week(week) -> str:
+    """Tuần gửi lên phải là YYYY-MM-DD của một ngày thứ hai."""
     try:
-        ok = isinstance(week, str) and date.fromisoformat(week).weekday() == 0 and len(week) == 10
+        ok = isinstance(week, str) and len(week) == 10 and date.fromisoformat(week).weekday() == 0
     except ValueError:
         ok = False
     if not ok:
         raise ApiError(400, "Tuần không hợp lệ")
+    return week
+
+
+def h_paid(con, body, week, pid):
+    """Đánh dấu / bỏ đánh dấu một người đã thanh toán xong trong tuần (tuần chốt một lần)."""
+    week, pid = as_week(week), int(pid)
+    paid = body.get("paid")
+    if not isinstance(paid, bool):
+        raise ApiError(400, "Thiếu trạng thái thanh toán")
+    with write_tx(con):
+        if con.execute("SELECT 1 FROM players WHERE id = ?", (pid,)).fetchone() is None:
+            raise ApiError(404, "Không tìm thấy người chơi")
+        if paid:
+            con.execute("INSERT OR IGNORE INTO paid(week, player_id, paid_at) VALUES(?, ?, ?)", (week, pid, now_iso()))
+        else:
+            con.execute("DELETE FROM paid WHERE week = ? AND player_id = ?", (week, pid))
+    return {"state": load_state(con)}
+
+
+def h_transfer_create(con, body):
+    """Chuyển số dư trong một tuần: người thắng (from) chuyển cho người thua (to).
+    Giới hạn theo số thắng/thua còn lại do trang kiểm tra (tuần tính theo giờ trên điện thoại)."""
+    week = as_week(body.get("week"))
     src = as_int(body.get("from"), 1, 2**62, "Người chuyển")
     dst = as_int(body.get("to"), 1, 2**62, "Người nhận")
     if src == dst:
@@ -872,6 +903,7 @@ def purge_old() -> tuple[int, int]:
             con.execute("DELETE FROM evidence WHERE created_at < ?", (cutoff,))
             con.execute("DELETE FROM sessions WHERE closed_at IS NOT NULL AND created_at < ?", (cutoff,))
             con.execute("DELETE FROM transfers WHERE week < ?", (cutoff[:10],))
+            con.execute("DELETE FROM paid WHERE week < ?", (cutoff[:10],))
         known = {r["file"] for r in con.execute("SELECT file FROM evidence")}
     finally:
         con.close()
@@ -976,6 +1008,7 @@ ROUTES = [
     ("DELETE", r"/api/evidence/(\d+)",              h_evidence_delete, "token"),
     ("POST",   r"/api/transfers",                  h_transfer_create, "token"),
     ("DELETE", r"/api/transfers/(\d+)",             h_transfer_delete, "token"),
+    ("PUT",    r"/api/weeks/(\d{4}-\d{2}-\d{2})/paid/(\d+)", h_paid, "token"),
 ]
 PHOTO_ROUTES = (h_sample_upload, h_evidence_upload)  # nhận body lớn (ảnh base64)
 NO_CHANGE = (h_auth_pin, h_auth_logout, h_sample_upload)  # ghi nhưng không đổi dữ liệu trên trang

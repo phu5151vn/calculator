@@ -533,3 +533,56 @@ html.kb-open .sheet-body { padding-bottom: 14px; }
 /* ---------------------------------------------------------------- chuyển số dư trong tuần */
 
 .chip-btn small { font-size: 13px; font-weight: 700; }
+
+/* ---------------------------------------------------------------- thanh toán trong tuần */
+
+.settle { margin: 0 0 10px; padding: 12px 14px; border-radius: 18px; background: var(--felt-raise); }
+.settle-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.settle-head b { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 15.5px; }
+.settle-head b svg { width: 18px; height: 18px; stroke-width: 2.6; color: var(--pos); }
+.settle-head span { font-size: 14px; color: var(--ivory-dim); }
+.settle-bar { height: 6px; margin-top: 10px; border-radius: 3px; background: rgba(243, 235, 216, 0.1); overflow: hidden; }
+.settle-bar i { display: block; height: 100%; border-radius: 3px; background: var(--pos); transition: width 0.45s var(--ease); }
+.settle-left { display: grid; gap: 4px; margin-top: 10px; font-size: 14px; }
+.settle-left div { display: flex; justify-content: space-between; gap: 12px; }
+.settle-left span { color: var(--ivory-dim); }
+.settle-left b { font-weight: 700; }
+.settle.all { background: var(--pos-bg); }
+
+.wrow { min-height: 66px; }
+.wright { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.wright .amount { line-height: 1.15; transition: color 0.2s; }
+
+.av { position: relative; flex: none; }
+.av-ok {
+  position: absolute; right: -4px; bottom: -3px; width: 17px; height: 17px; border-radius: 50%;
+  display: grid; place-items: center; background: var(--pos); color: var(--felt-deep);
+  box-shadow: 0 0 0 2px var(--felt-raise);
+}
+.av-ok svg { width: 11px; height: 11px; stroke-width: 3.2; }
+
+/* nút trạng thái: chưa xong = viền mảnh theo màu âm/dương, đã xong = nền xanh nhạt có dấu tick */
+.pay {
+  height: 26px; padding: 0 10px 0 7px; border-radius: 13px;
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 13px; font-weight: 600; white-space: nowrap;
+  border: 1.5px solid rgba(243, 235, 216, 0.2); color: var(--ivory-dim);
+  transition: transform 0.15s var(--ease), background 0.2s, border-color 0.2s, color 0.2s;
+}
+.pay i { width: 14px; height: 14px; border-radius: 50%; display: grid; place-items: center; border: 1.5px solid currentColor; }
+.pay i svg { width: 10px; height: 10px; stroke-width: 3; opacity: 0; }
+.pay:active { transform: scale(0.94); }
+.pay.out { border-color: rgba(255, 122, 102, 0.45); color: var(--neg); }
+.pay.in { border-color: rgba(143, 227, 180, 0.45); color: var(--pos); }
+.pay.on { background: var(--pos-bg); border-color: transparent; color: var(--pos); }
+.pay.on i { background: var(--pos); border-color: var(--pos); color: var(--felt-deep); }
+.pay.on i svg { opacity: 1; }
+.pay.pop { animation: pay-pop 0.35s var(--ease); }
+@keyframes pay-pop { 40% { transform: scale(1.12); } }
+.pay-none { font-size: 13px; color: var(--ivory-faint); }
+
+/* đã thanh toán: lùi về sau, vẫn đọc được số; không gạch ngang */
+.row.paid .pname b { color: var(--ivory-dim); }
+.row.paid .amount { color: var(--ivory-faint); }
+.row.paid .avatar { opacity: 0.55; }
+@media (prefers-reduced-motion: reduce) { .pay.pop { animation: none; } .settle-bar i { transition: none; } }

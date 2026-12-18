@@ -77,6 +77,8 @@ const S = {
   loadError: null,
   tab: localStorage.getItem('calc.tab') || 'session',
   viewId: null,        // buổi đang xem ở tab "Buổi"; null = buổi đang mở mới nhất
+  justPaid: null,       // người vừa được tick: nút "nảy" một lần ở lần render kế tiếp
+  paidOrder: new Map(), // ymd tuần → Set người đã thanh toán lúc mở trang, để sắp thứ tự hàng
   weekKey: null,       // tuần đang xem ở tab "Theo tuần" (ymd thứ hai); null = tuần này
   animate: true,       // chỉ chạy animation vào màn khi đổi tab/đổi buổi, không phải mỗi lần render lại
 };
@@ -211,6 +213,8 @@ function weekLabel(w) {
 
 /** Các lần chuyển số dư của một tuần (key = ymd thứ hai). */
 const weekTransfers = (key) => (S.data.transfers || []).filter((t) => t.week === key);
+/** Những người đã thanh toán xong trong tuần: Map player_id → paid_at. */
+const weekPaid = (key) => new Map((S.data.paid || []).filter((x) => x.week === key).map((x) => [x.player_id, x.paid_at]));
 
 /** Tổng của các buổi ĐÃ CHỐT trong tuần, và tổng theo từng người.
  *  Mỗi người: base = tổng các buổi, moved = nhận − chuyển đi, net = base + moved. */
@@ -762,6 +766,12 @@ function viewWeeks() {
   const transfers = weekTransfers(key);
   const t = weekTotals(w.sessions, transfers);
   const canMove = t.players.some((p) => p.net > 0) && t.players.some((p) => p.net < 0);
+  const paid = weekPaid(key);
+  // Người chưa thanh toán lên đầu, theo trạng thái lúc mở trang (F5): bấm tick thì hàng không nhảy chỗ.
+  if (!S.paidOrder.has(key)) S.paidOrder.set(key, new Set(paid.keys()));
+  const before = S.paidOrder.get(key);
+  const ranked = t.players.map((p, i) => ({ ...p, rank: i + 1 }))
+    .sort((a, b) => before.has(a.id) - before.has(b.id) || a.rank - b.rank);
   const open = w.sessions.length - t.count;
   const label = weekLabel(w);
   const closed = w.sessions.filter((x) => x.closed_at);
@@ -775,11 +785,8 @@ function viewWeeks() {
       </div>
     </section>
     ${t.players.length ? `<h2 class="group-title">Theo người chơi <small>${t.players.length} người</small></h2>
-      <div class="rows">${t.players.map((p, i) => `<div class="row">
-        <span class="rank">${i + 1}</span>${avatar(p.name, 'sm')}
-        <div class="pname"><b>${esc(p.name)}</b><small>${p.count} buổi${p.moved
-          ? `<span class="num">, gốc ${signed(p.base)}, ${p.moved < 0 ? 'chuyển đi' : 'nhận'} ${fmt(p.moved)}</span>` : ''}</small></div>
-        <span class="amount num ${tone(p.net)}">${signed(p.net)}</span></div>`).join('')}</div>` : ''}
+      ${settleBox(t.players, paid)}
+      <div class="rows">${ranked.map((p) => playerWeekRow(p, paid)).join('')}</div>` : ''}
     ${t.players.length ? `<h2 class="group-title">Chuyển số dư <small>${transfers.length ? `${transfers.length} lần` : 'thắng → thua'}</small></h2>
       ${transfers.length ? `<div class="rows">${transfers.map((x) => `<div class="row">
         ${avatar(pname(x.from), 'sm')}
@@ -790,6 +797,45 @@ function viewWeeks() {
         : transfers.length ? '' : '<p class="note">Cần có cả người thắng và người thua trong tuần.</p>'}` : ''}
     ${closed.length ? `<h2 class="group-title">Các buổi đã chốt <small>${closed.length} buổi</small></h2>
       <div class="rows">${closed.map(sessionRow).join('')}</div>` : ''}`);
+}
+
+/** Tiến độ thanh toán của tuần: bao nhiêu người đã xong, còn phải thu từ người thua và trả cho người thắng. */
+function settleBox(players, paid) {
+  const due = players.filter((p) => p.net);
+  if (!due.length) return '';
+  const done = due.filter((p) => paid.has(p.id)).length;
+  const left = due.filter((p) => !paid.has(p.id));
+  const owe = left.filter((p) => p.net < 0), get = left.filter((p) => p.net > 0);
+  const sum = (xs) => xs.reduce((t, p) => t + Math.abs(p.net), 0);
+  const pct = Math.round((done / due.length) * 100);
+  return `<div class="settle ${done === due.length ? 'all' : ''}">
+    <div class="settle-head"><b>${done === due.length ? `${I.check}Đã thanh toán xong cả tuần` : 'Thanh toán'}</b>
+      <span class="num">${done}/${due.length} người</span></div>
+    <div class="settle-bar" role="progressbar" aria-valuemin="0" aria-valuemax="${due.length}" aria-valuenow="${done}"><i style="width:${pct}%"></i></div>
+    ${left.length ? `<div class="settle-left">
+      ${owe.length ? `<div><span>Còn thu từ ${owe.length} người thua</span><b class="num neg">${fmt(sum(owe))}</b></div>` : ''}
+      ${get.length ? `<div><span>Còn trả cho ${get.length} người thắng</span><b class="num pos">${fmt(sum(get))}</b></div>` : ''}
+    </div>` : ''}
+  </div>`;
+}
+
+/** Một người trong tổng tuần: số cuối tuần, và nút trạng thái thanh toán ngay bên dưới số.
+ *  Người thua thì "trả", người thắng thì "nhận"; hoà thì không cần thanh toán. */
+function playerWeekRow(p, paid) {
+  const on = paid.has(p.id);
+  const verb = p.net < 0 ? 'trả' : 'nhận';
+  const pop = S.justPaid === p.id;
+  const sub = [`${p.count} buổi`];
+  if (p.moved) sub.push(`gốc ${signed(p.base)}, ${p.moved < 0 ? 'chuyển đi' : 'nhận'} ${fmt(p.moved)}`);
+  const btn = !p.net ? '<span class="pay-none">Hoà</span>'
+    : `<button class="pay ${on ? 'on' : p.net < 0 ? 'out' : 'in'} ${pop ? 'pop' : ''}" data-action="toggle-paid" data-id="${p.id}" aria-pressed="${on}"
+        aria-label="${esc(p.name)} ${on ? `đã ${verb}, bấm để bỏ đánh dấu` : `chưa ${verb}, bấm để đánh dấu đã ${verb}`}">
+        <i>${I.check}</i>${on ? `Đã ${verb}` : `Chưa ${verb}`}</button>`;
+  return `<div class="row wrow ${on ? 'paid' : ''}">
+    <span class="rank">${p.rank}</span>
+    <span class="av">${avatar(p.name, 'sm')}${on ? `<i class="av-ok">${I.check}</i>` : ''}</span>
+    <div class="pname"><b>${esc(p.name)}</b><small class="num">${sub.join(' · ')}</small></div>
+    <div class="wright"><span class="amount num ${tone(p.net)}">${signed(p.net)}</span>${btn}</div></div>`;
 }
 
 /* ---------------------------------------------------------------- tab: Người chơi */
@@ -1205,6 +1251,19 @@ async function transferSheet(key) {
   draw();
 }
 
+/** Tick đã thanh toán / bỏ tick cho một người trong tuần. Cần PIN. */
+async function togglePaid(key, pid) {
+  if (!key || !(await ensureAuth('Cần mã PIN để đánh dấu thanh toán.'))) return;
+  const paid = !weekPaid(key).has(pid);
+  // Đổi ngay trên màn hình rồi mới gửi lên server; lỗi thì tải lại để về đúng trạng thái.
+  const rest = (S.data.paid || []).filter((x) => !(x.week === key && x.player_id === pid));
+  S.data.paid = paid ? [...rest, { week: key, player_id: pid, paid_at: new Date().toISOString() }] : rest;
+  S.justPaid = paid ? pid : null;
+  render();
+  S.justPaid = null;
+  if (!(await mutate('PUT', `/weeks/${key}/paid/${pid}`, { paid }))) reload();
+}
+
 async function deleteTransfer(id) {
   const x = (S.data.transfers || []).find((t) => t.id === id);
   if (!x || !(await ensureAuth())) return;
@@ -1594,6 +1653,7 @@ const ACTIONS = {
   'pick-week': (b) => { S.weekKey = b.dataset.key; render(); },
   'transfer-new': () => transferSheet(S.weekKey),
   'transfer-del': (b) => deleteTransfer(+b.dataset.id),
+  'toggle-paid': (b) => togglePaid(S.weekKey, +b.dataset.id),
   'new-session': () => newSessionSheet(),
   'session-menu': () => sessionMenu(),
   'rename-session': () => { const s = currentSession(); if (s) renameSession(s); },
