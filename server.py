@@ -29,7 +29,8 @@ Chạy:
 Backup nhất quán (dùng SQLite backup API, an toàn khi app đang ghi), xuất ra stdout:
     python server.py backup > calculator.db
 Đặt/đổi mã PIN (đọc từ stdin để PIN không nằm trong lịch sử shell hay danh sách tiến trình):
-    printf '%s' "$PIN" | python server.py set-pin
+    printf '%s' "$PIN" | python server.py set-pin    # thay TẤT CẢ mã đang có bằng mã này
+    printf '%s' "$PIN" | python server.py add-pin    # thêm một mã, các mã cũ vẫn dùng được
 """
 from __future__ import annotations
 
@@ -408,12 +409,43 @@ def hash_pin(pin: str, salt: bytes) -> bytes:
     return hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, PIN_ITER)
 
 
-def store_pin(con, pin: str) -> None:
+def encode_pin(pin: str) -> str:
     if not valid_pin_format(pin):
         raise ValueError("Mã PIN phải gồm 4–12 chữ số")
     salt = os.urandom(16)
-    value = f"{salt.hex()}${hash_pin(pin, salt).hex()}"
+    return f"{salt.hex()}${hash_pin(pin, salt).hex()}"
+
+
+def pin_hashes(con) -> list[str]:
+    """Mọi mã PIN đang dùng được: mã chính (key 'pin') và các mã thêm (key 'pin:<id>')."""
+    rows = con.execute("SELECT value FROM settings WHERE key = 'pin' OR key LIKE 'pin:%' ORDER BY key")
+    return [r["value"] for r in rows]
+
+
+def pin_matches(pin: str, stored: list[str]) -> bool:
+    """So với tất cả mã, không dừng sớm, để thời gian trả lời không lộ mã nào khớp."""
+    ok = False
+    for value in stored:
+        salt_hex, _, want_hex = value.partition("$")
+        ok |= hmac.compare_digest(hash_pin(pin, bytes.fromhex(salt_hex)).hex(), want_hex)
+    return ok
+
+
+def add_pin(con, pin: str) -> bool:
+    """Thêm một mã PIN, giữ các mã cũ và các phiên đang mở. Mã đã có thì trả về False."""
+    value = encode_pin(pin)
     with write_tx(con):
+        if pin_matches(pin, pin_hashes(con)):
+            return False
+        con.execute("INSERT INTO settings(key, value) VALUES(?, ?)", (f"pin:{secrets.token_hex(4)}", value))
+    return True
+
+
+def store_pin(con, pin: str) -> None:
+    """Đặt mã PIN duy nhất: thay mã chính và xoá mọi mã thêm."""
+    value = encode_pin(pin)
+    with write_tx(con):
+        con.execute("DELETE FROM settings WHERE key LIKE 'pin:%'")
         con.execute(
             "INSERT INTO settings(key, value) VALUES('pin', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -423,20 +455,19 @@ def store_pin(con, pin: str) -> None:
 
 
 def check_pin(con, pin, ip: str) -> None:
-    """Không đúng thì raise ApiError(403, code="pin"); sai liên tục thì khoá IP một lúc."""
+    """Khớp một mã bất kỳ là qua. Không đúng thì raise ApiError(403, code="pin"); sai liên tục thì khoá IP một lúc."""
     now = time.monotonic()
     with _pin_mutex:
         fails, until = _pin_fail.get(ip, (0, 0.0))
         if until > now:
             raise ApiError(429, f"Nhập sai quá nhiều, thử lại sau {int(until - now) // 60 + 1} phút",
                            code="pin_locked")
-    row = con.execute("SELECT value FROM settings WHERE key = 'pin'").fetchone()
-    if row is None:
+    stored = pin_hashes(con)
+    if not stored:
         raise ApiError(503, "Máy chủ chưa đặt mã PIN", code="pin")
     if not pin:
         raise ApiError(403, "Chưa nhập mã PIN", code="pin")
-    salt_hex, _, want_hex = row["value"].partition("$")
-    ok = valid_pin_format(pin) and hmac.compare_digest(hash_pin(pin, bytes.fromhex(salt_hex)).hex(), want_hex)
+    ok = valid_pin_format(pin) and pin_matches(pin, stored)
     with _pin_mutex:
         if ok:
             _pin_fail.pop(ip, None)
@@ -1171,7 +1202,7 @@ def h_evidence_delete(con, body, eid):
 
 # Guard của từng route, kiểm ở server (không tin gì từ giao diện):
 #   None   : ai cũng gọi được
-#   "pin"  : body.pin phải đúng mã PIN (giới hạn số lần sai theo IP)
+#   "pin"  : body.pin phải khớp một mã PIN đang có (giới hạn số lần sai theo IP)
 #   "token": header "Authorization: Bearer <token>" phải là token còn hạn
 #   "token_if_reopened": như "token" nếu buổi (nhóm 1 của path) đã từng chốt rồi mở lại;
 #            buổi mới đang chơi thì ai cũng nhập số / chốt được
@@ -1439,16 +1470,21 @@ def backup_to_stdout() -> None:
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "backup":
         return backup_to_stdout()
-    if len(sys.argv) > 1 and sys.argv[1] == "set-pin":
+    if len(sys.argv) > 1 and sys.argv[1] in ("set-pin", "add-pin"):
         init_db()
         con = connect()
         try:
-            store_pin(con, sys.stdin.read().strip())
+            pin = sys.stdin.read().strip()
+            if sys.argv[1] == "set-pin":
+                store_pin(con, pin)
+                done = "Đã đặt mã PIN"
+            else:
+                done = "Đã thêm mã PIN" if add_pin(con, pin) else "Mã PIN này đã có sẵn"
         except ValueError as e:
             sys.exit(str(e))
         finally:
             con.close()
-        print("Đã đặt mã PIN", file=sys.stderr)
+        print(done, file=sys.stderr)
         return
     if not (STATIC_DIR / "index.html").is_file():
         sys.exit(f"Không thấy {STATIC_DIR / 'index.html'}")

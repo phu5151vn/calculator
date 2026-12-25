@@ -12,16 +12,19 @@ thao tác sửa (đổi tên, đổi giá VIP, mở lại buổi đã chốt, xo
 người chơi) cần mã PIN; không có PIN thì chỉ thêm được người đã có tên vào buổi.
 Nhập PIN đúng thì server cấp token 12 giờ, các API sửa kiểm token ở server (`Authorization: Bearer`).
 Server chỉ lưu bản băm của PIN và của token; sai PIN 5 lần liên tiếp thì IP đó bị khoá 5 phút;
-đổi PIN thì mọi token cũ bị thu hồi.
+đổi PIN (`set-pin`) thì mọi token cũ bị thu hồi.
 
 Nhiều máy cùng mở một buổi: máy nào sửa thì các máy khác cập nhật ngay (luồng Server-Sent Events
 `/api/events`; app đóng/ẩn thì ngắt, mở lại thì nối lại; mỗi phút vẫn kiểm tra lại phòng khi SSE
 bị chặn). Số liệu lưu theo từng người chơi, nên hai máy nhập hai người khác nhau cùng lúc không
 đè mất số của nhau; ô đang gõ không bị giật hay đóng bàn phím khi máy khác sửa.
 
-Đặt hoặc đổi mã PIN (đọc từ stdin, 4–12 chữ số):
+Có thể có nhiều mã PIN cùng lúc, nhập đúng mã nào cũng được (đọc từ stdin, 4–12 chữ số):
 
 ```bash
+# thêm một mã, các mã cũ vẫn dùng được
+printf '%s' "$PIN" | docker exec -i calculator python /app/server.py add-pin
+# thay TẤT CẢ mã đang có bằng một mã mới
 printf '%s' "$PIN" | docker exec -i calculator python /app/server.py set-pin
 ```
 
